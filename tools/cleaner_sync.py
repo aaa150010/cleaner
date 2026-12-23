@@ -57,7 +57,7 @@ LOCAL_TEAM = "CLEANERDEV"
 CERT_CN = "Cleaner Local Code Signing"
 FEED_PORT = 47832
 FEED_BASE = f"http://127.0.0.1:{FEED_PORT}"
-PATCH_REVISION = int(os.environ.get("CLEANER_PATCH_REVISION", "1"))
+PATCH_REVISION = int(os.environ.get("CLEANER_PATCH_REVISION", "2"))
 GITHUB_REPO = "aaa150010/cleaner"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 PUBLIC_FEED_URL = f"{GITHUB_REPO_URL}/releases/latest/download/appcast.xml"
@@ -848,6 +848,21 @@ def patch_main_binary(app: Path) -> None:
             "name": "onboarding_completed_default",
             "find": "020141b200008052610280d20100faf2030080d2a3b72394",
             "replace": "020141b220008052610280d20100faf2030080d2a3b72394",
+        },
+        {
+            "name": "onboarding_completed_default_view",
+            "find": "020141b200008052610280d20100faf2030080d214a32394",
+            "replace": "020141b220008052610280d20100faf2030080d214a32394",
+        },
+        {
+            "name": "onboarding_completed_default_view_2",
+            "find": "020141b200008052610280d20100faf2030080d217c02194",
+            "replace": "020141b220008052610280d20100faf2030080d217c02194",
+        },
+        {
+            "name": "onboarding_completed_default_settings",
+            "find": "020141b200008052030080d2cad21794",
+            "replace": "020141b220008052030080d2cad21794",
         },
         {
             "name": "runner_renderer_not_template",

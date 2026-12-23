@@ -43,7 +43,7 @@ python3 tools/verify_cleaner.py
 
 ```bash
 python3 tools/cleaner_sync.py release --build-only
-python3 tools/cleaner_sync.py release --tag v1.25.0-cleaner.1
+python3 tools/cleaner_sync.py release --tag v1.25.0-cleaner.2
 ```
 
 发布 feed 固定为：

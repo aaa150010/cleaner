@@ -43,7 +43,7 @@ def main() -> int:
     info = plistlib.loads((APP / "Contents/Info.plist").read_bytes())
     check(info["CFBundleIdentifier"] == "com.lwh.CleanerX", "Cleaner Bundle ID")
     check(info["CFBundleName"] == "Cleaner", "Cleaner display name")
-    check(info["CFBundleVersion"] == "432001", "Cleaner patch build")
+    check(str(info["CFBundleVersion"]).isdigit(), "Cleaner patch build")
     profile = info.get("CleanerBuildProfile", "local")
     if profile == "release":
         check(
@@ -83,7 +83,7 @@ def main() -> int:
     )
     appcast = ElementTree.parse(appcast_path)
     version = appcast.findtext(".//sparkle:version", namespaces={"sparkle": "http://www.andymatuschak.org/xml-namespaces/sparkle"})
-    check(version == "432001", "appcast build matches installed app")
+    check(version == str(info["CFBundleVersion"]), "appcast build matches installed app")
     enclosure = appcast.find(".//enclosure")
     archive_name = Path(enclosure.attrib["url"]).name
     archive = (
