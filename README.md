@@ -37,6 +37,30 @@ python3 tools/cleaner_sync.py install-agent
 python3 tools/verify_cleaner.py
 ```
 
+## GitHub 发布
+
+发布构建只在本机运行，因为只有本机安装了原版 Mole。构建流程会生成 arm64 应用、DMG、Sparkle ZIP 和 appcast，然后上传到公开仓库的 Releases：
+
+```bash
+python3 tools/cleaner_sync.py release --build-only
+python3 tools/cleaner_sync.py release --tag v1.25.0-cleaner.1
+```
+
+发布 feed 固定为：
+
+```text
+https://github.com/aaa150010/cleaner/releases/latest/download/appcast.xml
+```
+
+仓库只提交构建脚本、龙图标资源和说明；不提交 Mole.app、完整反编译工程、签名私钥或本机 `CleanerSync` 状态。
+
+## 朋友安装
+
+1. 打开 `https://github.com/aaa150010/cleaner/releases/latest`，下载最新的 `Cleaner-*-arm64.dmg`。
+2. 打开 DMG，把 `Cleaner.app` 拖到 Applications。
+3. 首次打开如果被 macOS 拦截，到“系统设置 → 隐私与安全性”点击“仍要打开”；或在终端执行 `xattr -dr com.apple.quarantine /Applications/Cleaner.app`。
+4. 后续版本由应用内的 Sparkle 从公开 GitHub feed 检查并提示安装。
+
 查看同步器状态：
 
 ```bash
