@@ -684,11 +684,14 @@ def verify_identity_materials() -> dict:
             f"signing certificate {digest} not found in keychain {keychain}"
         )
 
-    p12_check = subprocess.run(
-        ["openssl", "pkcs12", "-legacy", "-in", str(SIGNING / "cert.p12"), "-nodes", "-passin", f"pass:{password}"],
-        capture_output=True,
-        timeout=30,
-    )
+    p12_base = ["openssl", "pkcs12", "-in", str(SIGNING / "cert.p12"), "-nodes", "-passin", f"pass:{password}"]
+    p12_check = subprocess.run(p12_base, capture_output=True, timeout=30)
+    if p12_check.returncode != 0:
+        p12_check = subprocess.run(
+            p12_base[:2] + ["-legacy", *p12_base[2:]],
+            capture_output=True,
+            timeout=30,
+        )
     if p12_check.returncode != 0:
         raise SyncError("cert.p12 is unreadable with keychain-password")
     p12_der = subprocess.run(
@@ -816,24 +819,28 @@ def setup_identity() -> dict:
 
     p12 = SIGNING / "cert.p12"
     if not p12.exists():
-        run(
-            [
-                "openssl",
-                "pkcs12",
-                "-export",
-                "-legacy",
-                "-out",
-                str(p12),
-                "-inkey",
-                str(key),
-                "-in",
-                str(cert),
-                "-name",
-                CERT_CN,
-                "-passout",
-                f"pass:{password}",
-            ]
+        p12_export = [
+            "openssl",
+            "pkcs12",
+            "-export",
+            "-out",
+            str(p12),
+            "-inkey",
+            str(key),
+            "-in",
+            str(cert),
+            "-name",
+            CERT_CN,
+            "-passout",
+            f"pass:{password}",
+        ]
+        legacy_export = run(
+            p12_export[:3] + ["-legacy", *p12_export[3:]],
+            check=False,
+            secrets=(password,),
         )
+        if legacy_export.returncode != 0:
+            run(p12_export, secrets=(password,))
 
     if not keychain.exists():
         run(["security", "create-keychain", "-p", password, str(keychain)])

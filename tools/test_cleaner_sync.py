@@ -543,3 +543,51 @@ class RemoteAssetVerificationTests(unittest.TestCase):
             with mock.patch.object(cs, "run", side_effect=make_run(view_payload, appcast_content=b"<tampered/>")):
                 with self.assertRaises(cs.SyncError):
                     cs.verify_remote_assets("v1.26.0-cleaner.5", base / "artifacts", ["a.dmg", "a.zip", "appcast.xml"])
+
+
+class Pkcs12CompatibilityTests(unittest.TestCase):
+    def test_verify_materials_falls_back_to_legacy_for_p12(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            signing = base / "signing"
+            keys = base / "keys"
+            signing.mkdir()
+            keys.mkdir()
+            for name in cs.IDENTITY_STATE_FILES:
+                (signing / name).write_text("placeholder")
+            (signing / "keychain-password").write_text("pw123456")
+            seed = b"z" * 32
+            (keys / "sparkle_ed25519.seed").write_text(base64.b64encode(seed).decode() + "\n")
+            (keys / "sparkle_ed25519.pub").write_text(
+                base64.b64encode(cs.sparkle_public_from_seed(keys / "sparkle_ed25519.seed")).decode() + "\n"
+            )
+            pkcs12_calls = []
+
+            def fake_subprocess_run(cmd, **kwargs):
+                if cmd[:3] == ["openssl", "pkcs12", "-legacy"]:
+                    pkcs12_calls.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 0, stdout=b"P12_PEM", stderr=b"")
+                if cmd[:2] == ["openssl", "pkcs12"]:
+                    pkcs12_calls.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"unsupported")
+                if cmd[:3] == ["openssl", "pkey", "-outform"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=b"SAME_DER", stderr=b"")
+                raise AssertionError(f"unexpected subprocess: {cmd}")
+
+            def fake_run(args, **kwargs):
+                if args[0] == "openssl":
+                    return subprocess.CompletedProcess(args, 0, stdout="SHA1 Fingerprint=AABBCCDD\n", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout="1) AABBCCDD", stderr="")
+
+            with mock.patch.object(cs, "SIGNING", signing), mock.patch.object(
+                cs, "KEYS", keys
+            ), mock.patch.object(cs, "run", side_effect=fake_run), mock.patch.object(
+                cs, "_pem_public_der", return_value=b"SAME_PUB"
+            ), mock.patch.object(
+                cs.subprocess, "run", side_effect=fake_subprocess_run
+            ):
+                ident = cs.verify_identity_materials()
+            self.assertEqual(ident["root_sha1"], "AABBCCDD")
+            self.assertEqual(len(pkcs12_calls), 2)
+            self.assertNotIn("-legacy", pkcs12_calls[0])
+            self.assertIn("-legacy", pkcs12_calls[1])
