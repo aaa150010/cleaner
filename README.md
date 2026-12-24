@@ -2,7 +2,7 @@
 
 Cleaner 是从本机已安装的 `/Applications/Mole.app` 派生出来的本地图形版应用。它复用 Mole 的原始 SwiftUI/AppKit 可执行文件、界面、交互和功能实现，只修改品牌、图标、Bundle/Helper 身份、Sparkle 更新源和会员限制。
 
-当前构建基于 Mole GUI `1.25.0 (432)`，产物安装到 `/Applications/Cleaner.app`。原版 Mole 保持只读，继续作为更新同步的上游来源。
+当前构建基于 Mole GUI `1.26.0 (445)`，产物安装到 `/Applications/Cleaner.app`。原版 Mole 保持只读，继续作为更新同步的上游来源。
 
 ## 已实现
 
@@ -43,7 +43,7 @@ python3 tools/verify_cleaner.py
 
 ```bash
 python3 tools/cleaner_sync.py release --build-only
-python3 tools/cleaner_sync.py release --tag v1.25.0-cleaner.2
+python3 tools/cleaner_sync.py release --tag v1.26.0-cleaner.2
 ```
 
 发布 feed 固定为：
@@ -104,4 +104,4 @@ arm64 和 x86_64 都使用完整字节上下文匹配，不依赖固定文件偏
 - 原版 Mole 与 Cleaner 可同时运行。
 - 本地 feed、Sparkle 更新检测、版本升级模拟和自签验证均已通过。
 
-仅用于本机自用，不公开分发。
+后续 Mole 升级的完整执行约定见 `AGENTS.md`。

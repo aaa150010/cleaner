@@ -818,8 +818,8 @@ def patch_main_binary(app: Path) -> None:
         },
         {
             "name": "license_status_setter",
-            "find": "f85fbca9f65701a9f44f02a9fd7b03a9fdc30091ff4301d1f30300aa000080d2ac2d0094550000f0b5621b9108805ff8082140f9e90308aab07200f0109e45f9",
-            "replace": "c0035fd6f65701a9f44f02a9fd7b03a9fdc30091ff4301d1f30300aa000080d2ac2d0094550000f0b5621b9108805ff8082140f9e90308aab07200f0109e45f9",
+            "find": "f85fbca9f65701a9f44f02a9fd7b03a9fdc30091ff4301d1f30300aa000080d2e42e009475000090b532149108805ff8082140f9e90308aa107500d0106646f9",
+            "replace": "c0035fd6f65701a9f44f02a9fd7b03a9fdc30091ff4301d1f30300aa000080d2e42e009475000090b532149108805ff8082140f9e90308aa107500d0106646f9",
         },
         {
             "name": "x86_license_gate_licensed",
@@ -836,38 +836,38 @@ def patch_main_binary(app: Path) -> None:
         {
             "name": "x86_license_status_setter",
             "arch": "x86_64",
-            "find": "554889e54157415641554154534883ec584889fb31ffe885cc0000",
-            "replace": "c34889e54157415641554154534883ec584889fb31ffe885cc0000",
+            "find": "554889e54157415641554154534883ec584889fb31ffe885d10000",
+            "replace": "c34889e54157415641554154534883ec584889fb31ffe885d10000",
         },
         {
             "name": "settings_license_action_noop",
-            "find": "c0ffff9000901f9141feffb0213004917235cc17",
-            "replace": "c0ffff9000901f9141feffb021300491c0035fd6",
+            "find": "a0ffffd000b02c9101feffd021803a91c718cb17",
+            "replace": "a0ffffd000b02c9101feffd021803a91c0035fd6",
         },
         {
             "name": "onboarding_completed_default",
-            "find": "020141b200008052610280d20100faf2030080d2a3b72394",
-            "replace": "020141b220008052610280d20100faf2030080d2a3b72394",
+            "find": "020141b200008052610280d20100faf2030080d278812494",
+            "replace": "020141b220008052610280d20100faf2030080d278812494",
         },
         {
             "name": "onboarding_completed_default_view",
-            "find": "020141b200008052610280d20100faf2030080d214a32394",
-            "replace": "020141b220008052610280d20100faf2030080d214a32394",
+            "find": "020141b200008052610280d20100faf2030080d2e96c2494",
+            "replace": "020141b220008052610280d20100faf2030080d2e96c2494",
         },
         {
             "name": "onboarding_completed_default_view_2",
-            "find": "020141b200008052610280d20100faf2030080d217c02194",
-            "replace": "020141b220008052610280d20100faf2030080d217c02194",
+            "find": "020141b200008052610280d20100faf2030080d292772294",
+            "replace": "020141b220008052610280d20100faf2030080d292772294",
         },
         {
             "name": "onboarding_completed_default_settings",
-            "find": "020141b200008052030080d2cad21794",
-            "replace": "020141b220008052030080d2cad21794",
+            "find": "020141b200008052030080d27d781894",
+            "replace": "020141b220008052030080d27d781894",
         },
         {
             "name": "runner_renderer_not_template",
-            "find": "e00318aa22008052643c2594",
-            "replace": "e00318aa02008052643c2594",
+            "find": "e0031aaa220080527a0f2694",
+            "replace": "e0031aaa020080527a0f2694",
         },
     ]
     patch_macho_patterns(executable, patterns)
