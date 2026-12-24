@@ -5,7 +5,6 @@ import argparse
 import base64
 import fcntl
 import json
-import math
 import os
 import plistlib
 import re
@@ -57,7 +56,7 @@ LOCAL_TEAM = "CLEANERDEV"
 CERT_CN = "Cleaner Local Code Signing"
 FEED_PORT = 47832
 FEED_BASE = f"http://127.0.0.1:{FEED_PORT}"
-PATCH_REVISION = int(os.environ.get("CLEANER_PATCH_REVISION", "2"))
+PATCH_REVISION = int(os.environ.get("CLEANER_PATCH_REVISION", "3"))
 GITHUB_REPO = "aaa150010/cleaner"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 PUBLIC_FEED_URL = f"{GITHUB_REPO_URL}/releases/latest/download/appcast.xml"
@@ -519,45 +518,22 @@ def make_icns(source: Path, output: Path) -> None:
         run(["iconutil", "-c", "icns", str(iconset), "-o", str(output)])
 
 
-def make_s_dragon_runner(
-    source: Path,
-    output: Path,
-    *,
-    frame_w: int,
-    frame_h: int,
-    frames: int,
-) -> None:
-    image = Image.open(source).convert("RGBA")
-    pixels = image.load()
-    for y in range(image.height):
-        for x in range(image.width):
-            r, g, b, alpha = pixels[x, y]
-            if alpha < 20:
-                pixels[x, y] = (r, g, b, 0)
-    alpha_box = image.getchannel("A").point(lambda value: 255 if value > 80 else 0).getbbox()
-    if alpha_box is None:
-        raise SyncError(f"S dragon runner source is empty: {source}")
-    image = image.crop(alpha_box)
-    target_w = round(frame_w * 0.96)
-    target_h = round(frame_h * 0.74)
-    image = image.resize((target_w, target_h), Image.Resampling.LANCZOS)
-    canvas = Image.new("RGBA", (frame_w, frame_h), (0, 0, 0, 0))
-    canvas.alpha_composite(
-        image,
-        ((frame_w - target_w) // 2, (frame_h - target_h) // 2),
-    )
-    sheet = Image.new("RGBA", (frame_w * frames, frame_h), (0, 0, 0, 0))
-    amplitude = frame_h * 0.075
-    for index in range(frames):
-        phase = 2 * math.pi * index / frames
-        frame = Image.new("RGBA", (frame_w, frame_h), (0, 0, 0, 0))
-        for x in range(frame_w):
-            progress = x / max(1, frame_w - 1)
-            shift = int(round(amplitude * math.sin(2 * math.pi * progress * 1.15 + phase)))
-            column = canvas.crop((x, 0, x + 1, frame_h))
-            frame.paste(column, (x, shift))
-        sheet.alpha_composite(frame, (index * frame_w, 0))
-    sheet.save(output)
+def make_moon_runners(resources: Path) -> None:
+    source = ASSETS / "MoonRunner.png"
+    # The default slot has six frames. Keep the catch and rebound from the ten-frame strip.
+    keyframes = (0, 2, 4, 6, 7, 9)
+    with Image.open(source) as sheet:
+        if sheet.size != (3600, 250) or sheet.mode != "RGBA":
+            raise SyncError(f"Expected ten 360×250 RGBA frames in {source}")
+        compact = Image.new("RGBA", (178 * len(keyframes), 126))
+        for index, frame in enumerate(keyframes):
+            left = frame * 360
+            image = sheet.crop((left, 0, left + 360, 250))
+            image.thumbnail((178, 126), Image.Resampling.LANCZOS)
+            compact.paste(image, (index * 178, (126 - image.height) // 2))
+        compact.save(resources / "runner-mole.png")
+        compact.crop((0, 0, 178, 126)).save(resources / "runner-static.png")
+    shutil.copy2(source, resources / "runner-dragon.png")
 
 
 def make_brand_assets(resources: Path, identity: dict) -> None:
@@ -569,28 +545,7 @@ def make_brand_assets(resources: Path, identity: dict) -> None:
     logo = Image.open(app_icon).convert("RGBA").resize((940, 940), Image.Resampling.LANCZOS)
     logo.save(resources / "mole-logo.png")
 
-    runner = ASSETS / "SDragonRunner.png"
-    make_s_dragon_runner(
-        runner,
-        resources / "runner-mole.png",
-        frame_w=178,
-        frame_h=126,
-        frames=6,
-    )
-    make_s_dragon_runner(
-        runner,
-        resources / "runner-static.png",
-        frame_w=178,
-        frame_h=126,
-        frames=1,
-    )
-    make_s_dragon_runner(
-        runner,
-        resources / "runner-dragon.png",
-        frame_w=360,
-        frame_h=250,
-        frames=10,
-    )
+    make_moon_runners(resources)
 
     about_name = resources / "drgn.about.png"
     logo.save(about_name)

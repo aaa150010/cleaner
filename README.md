@@ -6,8 +6,8 @@ Cleaner 是从本机已安装的 `/Applications/Mole.app` 派生出来的本地�
 
 ## 已实现
 
-- 保留白底圆角、C 形红龙应用图标 `Assets/AppIcon-1024.png`，以及顶部 S 形红龙 runner 源图 `Assets/SDragonRunner.png`。
-- 生成并安装 Cleaner 图标、关于页图标和菜单栏龙动画。
+- 应用、Dock 和关于页使用「蓝月环星」图标，深蓝底上以 C 形蓝月环抱金星。
+- 菜单栏的小星星落入月牙后，月牙轻轻下沉再回弹。播放速度随 CPU 负载变化，静态模式显示首帧。
 - 重命名应用和可执行文件，隔离 Bundle ID `com.lwh.CleanerX`、Helper ID `com.lwh.CleanerX.systemhelper`、偏好域、日志、通知和 URL Scheme。
 - 首次安装预置 `onboardingCompleted=1`，跳过在新 Bundle ID 下会空白的原版首次引导窗口，直接进入完整主界面。
 - 反编译并修改原始许可证/完整性门禁：
@@ -22,9 +22,8 @@ Cleaner 是从本机已安装的 `/Applications/Mole.app` 派生出来的本地�
 ## 文件
 
 - `tools/cleaner_sync.py`：身份初始化、反编译补丁、品牌资源替换、签名、Sparkle 归档、本地 feed、同步守护进程。
-- `Assets/AppIcon-1024.png`：白底圆角、带留白的 C 形红龙应用图标。
-- `Assets/SDragonRunner.png`：顶部菜单栏 S 形挥动红龙 runner 源图。
-- `Assets/DragonTemplate.png`、`Assets/DragonTemplate@2x.png`：保留的龙模板素材。
+- `Assets/AppIcon-1024.png`：1024 × 1024 的「蓝月环星」图标源图。
+- `Assets/MoonRunner.png`：菜单栏透明动画序列，横排 10 帧，每帧 360 × 250。构建时从中提取默认 6 帧动画和静态图。
 
 本机运行状态位于 `~/Library/Application Support/CleanerSync/`，其中包含签名身份、Sparkle 密钥、构建缓存和本地更新 feed。私钥不应复制到其他机器。
 
@@ -43,7 +42,7 @@ python3 tools/verify_cleaner.py
 
 ```bash
 python3 tools/cleaner_sync.py release --build-only
-python3 tools/cleaner_sync.py release --tag v1.26.0-cleaner.2
+python3 tools/cleaner_sync.py release --tag v1.26.0-cleaner.3
 ```
 
 发布 feed 固定为：
@@ -52,7 +51,7 @@ python3 tools/cleaner_sync.py release --tag v1.26.0-cleaner.2
 https://github.com/aaa150010/cleaner/releases/latest/download/appcast.xml
 ```
 
-仓库只提交构建脚本、龙图标资源和说明；不提交 Mole.app、完整反编译工程、签名私钥或本机 `CleanerSync` 状态。
+仓库只提交构建脚本、图标资源和说明。Mole.app、完整反编译工程、签名私钥和本机 `CleanerSync` 状态保存在本地。
 
 ## 朋友安装
 
