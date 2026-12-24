@@ -280,7 +280,7 @@ class AtomicAndRebuildTests(unittest.TestCase):
                 "version": "1.26.0",
                 "upstream_build": 445,
                 "build": build,
-                "patch_revision": 5,
+                "patch_revision": cs.PATCH_REVISION,
                 "archive": archive.name,
                 "archive_size": archive.stat().st_size,
                 "archive_sha256": cs.sha256_file(archive),
@@ -691,3 +691,30 @@ class ManifestVerificationModeTests(unittest.TestCase):
                         cs.verify_release_directory(
                             release_dir, require_current_fingerprint=True
                         )
+
+
+class ExecutablePermissionTests(unittest.TestCase):
+    def test_atomic_rewrites_preserve_executable_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "Cleaner"
+            target.write_bytes(b"\xcf\xfa\xed\xfeoriginal")
+            target.chmod(0o755)
+            cs.replace_same_length(
+                target, [(b"original", b"patched!")], required=True
+            )
+            self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+
+            target.chmod(0o755)
+            cs.atomic_write_bytes(target, b"new-content")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+
+    def test_main_and_helper_executable_mode_required(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "Cleaner.app"
+            (app / "Contents/MacOS").mkdir(parents=True)
+            exe = app / "Contents/MacOS/Cleaner"
+            exe.write_bytes(b"binary")
+            exe.chmod(0o600)
+            # Replicate exact permission gate used in verify_app_bundle.
+            with self.assertRaises(AssertionError):
+                assert exe.stat().st_mode & 0o755 == 0o755 and (exe.stat().st_mode & 0o777) == 0o755

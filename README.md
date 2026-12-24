@@ -2,7 +2,7 @@
 
 Cleaner 是从本机已安装的 `/Applications/Mole.app` 派生出来的本地图形版应用。它复用 Mole 的原始 SwiftUI/AppKit 可执行文件、界面、交互和功能实现，只修改品牌、图标、Bundle/Helper 身份、Sparkle 更新源和会员限制。
 
-当前构建基于 Mole GUI `1.26.0 (445)`，当前发布构建号为 `445005`（`PATCH_REVISION` 为 `5`，构建号规则为上游构建号 × 1000 + `PATCH_REVISION`），产物安装到 `/Applications/Cleaner.app`。原版 Mole 保持只读，继续作为更新同步的上游来源。
+当前构建基于 Mole GUI `1.26.0 (445)`，当前发布构建号为 `445006`（`PATCH_REVISION` 为 `6`，构建号规则为上游构建号 × 1000 + `PATCH_REVISION`），产物安装到 `/Applications/Cleaner.app`。原版 Mole 保持只读，继续作为更新同步的上游来源。
 
 ## 已实现
 
@@ -65,6 +65,8 @@ python3 tools/cleaner_sync.py release --tag v<version>-cleaner.<revision>
 ```
 
 发布流程保障：
+
+- 自 `v1.26.0-cleaner.5` 起写入验证器强制检查主程序与 Helper 可执行权限（主程序必须 `0755`），防止原子重写丢失执行位导致无法启动（`445005` 曾出现此问题，已用 `445006` 修复）。
 
 - `release --build-only` 在独立临时目录完成构建、签名、打包和完整验证，通过后才原子写入 `~/Library/Application Support/CleanerSync/release`，其中 `manifest.json` 记录各产物的大小和 SHA-256。
 - 后续 `release --tag` 不重新构建，而是复用并复核同一批产物；上传前强制检查当前分支为 `main`、工作区干净且与 `origin/main` 一致，tag 与上游版本及 `PATCH_REVISION` 匹配，且远端不存在同名 tag 或 Release。

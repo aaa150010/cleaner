@@ -63,7 +63,7 @@ LOCAL_TEAM = "CLEANERDEV"
 CERT_CN = "Cleaner Local Code Signing"
 FEED_PORT = 47832
 FEED_BASE = f"http://127.0.0.1:{FEED_PORT}"
-PATCH_REVISION = int(os.environ.get("CLEANER_PATCH_REVISION", "5"))
+PATCH_REVISION = int(os.environ.get("CLEANER_PATCH_REVISION", "6"))
 GITHUB_REPO = "aaa150010/cleaner"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 PUBLIC_FEED_URL = f"{GITHUB_REPO_URL}/releases/latest/download/appcast.xml"
@@ -303,6 +303,8 @@ def git_network_args(args: list[str]) -> list[str]:
 
 def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if mode is None and path.exists():
+        mode = path.stat().st_mode & 0o777
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     temp_path = Path(temp_name)
     try:
@@ -606,7 +608,7 @@ def replace_same_length(
             raise SyncError(
                 f"unexpected residual {forbidden.decode(errors='replace')} ({residual} occurrences)"
             )
-    path.write_bytes(data)
+    atomic_write_bytes(path, data)
     return total
 
 
@@ -1300,7 +1302,7 @@ def patch_helper(app: Path, identity: dict) -> None:
                     f"{name} grew from {section.size} to {len(encoded)} bytes"
                 )
             data[start : start + section.size] = encoded + b" " * (section.size - len(encoded))
-    new_helper.write_bytes(data)
+    atomic_write_bytes(new_helper, bytes(data))
 
     replace_same_length(
         new_helper,
@@ -1794,6 +1796,16 @@ def verify_app_bundle(
     main_binary_path = app / "Contents/MacOS/Cleaner"
     if not main_binary_path.is_file():
         raise SyncError("main executable Contents/MacOS/Cleaner missing")
+    main_mode = main_binary_path.stat().st_mode & 0o777
+    if not (main_mode & 0o111) or main_mode != 0o755:
+        raise SyncError(
+            f"main executable has invalid permissions {oct(main_mode)}, expected 0o755"
+        )
+    helper_mode = helper.stat().st_mode & 0o777
+    if not (helper_mode & 0o111):
+        raise SyncError(
+            f"helper binary is not executable (mode {oct(helper_mode)})"
+        )
     main_binary = main_binary_path.read_bytes()
     for forbidden in FORBIDDEN_BINARY_STRINGS:
         if forbidden in main_binary:
@@ -2148,7 +2160,8 @@ def release_notes(version: str, build: int, upstream: dict) -> str:
             f"Cleaner {version} (build {build})",
             f"基于 Mole {upstream['version']} ({upstream['build']}) 构建。",
             "",
-            "本次更新加固了补丁锚点预检、严格 arm64 裁剪、签名与 Helper 约束校验，以及草稿核验后再正式发布的更新流程。",
+            "重要：修复了 v1.26.0-cleaner.5 (445005) 因构建写入未保留主程序执行权限（0600）导致无法启动的问题，并将验证器升级为强制检查可执行权限。已安装 445005 的用户请下载本次 DMG 覆盖安装。",
+            "包含补丁锚点预检、严格 arm64 裁剪、签名与 Helper 约束校验，以及草稿核验后再正式发布的更新流程加固。",
             "",
             "首次安装请下载 DMG，把 Cleaner.app 拖到 Applications。",
             "本版本使用本机自签证书，没有 Apple Developer ID 公证；",
