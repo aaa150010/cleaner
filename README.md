@@ -2,11 +2,11 @@
 
 Cleaner 是从本机已安装的 `/Applications/Mole.app` 派生出来的本地图形版应用。它复用 Mole 的原始 SwiftUI/AppKit 可执行文件、界面、交互和功能实现，只修改品牌、图标、Bundle/Helper 身份、Sparkle 更新源和会员限制。
 
-当前构建基于 Mole GUI `1.26.0 (445)`，当前发布构建号为 `445006`（`PATCH_REVISION` 为 `6`，构建号规则为上游构建号 × 1000 + `PATCH_REVISION`），产物安装到 `/Applications/Cleaner.app`。原版 Mole 保持只读，继续作为更新同步的上游来源。
+当前构建基于 Mole GUI `1.26.0 (445)`，当前发布构建号为 `445007`（`PATCH_REVISION` 为 `7`，构建号规则为上游构建号 × 1000 + `PATCH_REVISION`），产物安装到 `/Applications/Cleaner.app`。原版 Mole 保持只读，继续作为更新同步的上游来源。
 
 ## 已实现
 
-- 应用、Dock 和关于页使用「蓝月环星」图标，深蓝底上以 C 形蓝月环抱金星。
+- 应用、Dock、关于页以及 Mole 1.26 新增的棕色/浅色备选图标（`AppIconBrownDark.png`、`AppIconBrownLight.png`）统一使用「蓝月环星」图标，深蓝底上以 C 形蓝月环抱金星；安装和构建时会刷新 `.app` 目录修改时间并重新注册 LaunchServices，避免覆盖安装后 Dock 命中旧图标缓存。
 - 菜单栏的小星星落入月牙后，月牙轻轻下沉再回弹。播放速度随 CPU 负载变化，静态模式显示首帧。
 - 重命名应用和可执行文件，隔离 Bundle ID `com.lwh.CleanerX`、Helper ID `com.lwh.CleanerX.systemhelper`、偏好域、日志、通知和 URL Scheme。
 - 首次安装预置 `onboardingCompleted=1`，跳过在新 Bundle ID 下会空白的原版首次引导窗口，直接进入完整主界面。

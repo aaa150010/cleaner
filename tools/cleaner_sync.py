@@ -63,7 +63,7 @@ LOCAL_TEAM = "CLEANERDEV"
 CERT_CN = "Cleaner Local Code Signing"
 FEED_PORT = 47832
 FEED_BASE = f"http://127.0.0.1:{FEED_PORT}"
-PATCH_REVISION = int(os.environ.get("CLEANER_PATCH_REVISION", "6"))
+PATCH_REVISION = int(os.environ.get("CLEANER_PATCH_REVISION", "7"))
 GITHUB_REPO = "aaa150010/cleaner"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 PUBLIC_FEED_URL = f"{GITHUB_REPO_URL}/releases/latest/download/appcast.xml"
@@ -1025,13 +1025,19 @@ def make_brand_assets(resources: Path, identity: dict) -> None:
     make_icns(app_icon, icns)
     shutil.copy2(icns, resources / "mole.icns")
 
-    logo = Image.open(app_icon).convert("RGBA").resize((940, 940), Image.Resampling.LANCZOS)
+    with Image.open(app_icon) as icon_source:
+        logo = icon_source.convert("RGBA").resize((940, 940), Image.Resampling.LANCZOS)
     logo.save(resources / "mole-logo.png")
 
     make_moon_runners(resources)
 
     about_name = resources / "drgn.about.png"
     logo.save(about_name)
+
+    brown_base = Image.open(app_icon).convert("RGBA").resize((1024, 1024), Image.Resampling.LANCZOS)
+    for brown_name in ("AppIconBrownDark.png", "AppIconBrownLight.png"):
+        if (resources / brown_name).exists():
+            brown_base.save(resources / brown_name)
 
 
 def brand_text(value: str) -> str:
@@ -1516,7 +1522,32 @@ def stage_app(
     brand_resources(temp_app / "Contents/Resources")
     make_brand_assets(temp_app / "Contents/Resources", identity)
     sign_bundle(temp_app, identity)
+    touch_bundle_mtime(temp_app)
     return temp_app
+
+
+LSREGISTER_BIN = Path(
+    "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
+)
+
+
+def touch_bundle_mtime(app: Path) -> None:
+    now = time.time()
+    os.utime(app, (now, now))
+    for icon_name in ("Cleaner.icns", "mole.icns"):
+        icon_file = app / "Contents/Resources" / icon_name
+        if icon_file.exists():
+            os.utime(icon_file, (now, now))
+
+
+def refresh_launchservices_for_install(app: Path) -> None:
+    if not LSREGISTER_BIN.is_file():
+        return
+    for duplicate in (BUILD_APP, RELEASE / "Cleaner.app"):
+        if duplicate.resolve() != app.resolve() and duplicate.exists():
+            run([str(LSREGISTER_BIN), "-u", str(duplicate)], check=False)
+    touch_bundle_mtime(app)
+    run([str(LSREGISTER_BIN), "-f", "-R", "-trusted", str(app)], check=False)
 
 
 def atomic_replace_dir(source: Path, destination: Path) -> None:
@@ -1542,8 +1573,11 @@ def install_copy(source: Path, destination: Path) -> None:
         shutil.rmtree(staging)
     try:
         run(["ditto", str(source), str(staging)])
+        touch_bundle_mtime(staging)
         run(["codesign", "--verify", "--deep", "--strict", str(staging)])
         atomic_replace_dir(staging, destination)
+        if destination.resolve() == Path("/Applications/Cleaner.app"):
+            refresh_launchservices_for_install(destination)
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
@@ -1846,9 +1880,23 @@ def verify_app_bundle(
     icon = resources / "Cleaner.icns"
     if not icon.is_file():
         raise SyncError("Cleaner.icns missing")
+    expected_icon_hash = sha256_bytes(
+        Image.open(ASSETS / "AppIcon-1024.png").convert("RGBA").tobytes()
+    )
     with Image.open(icon) as image:
-        if image.convert("RGBA").getchannel("A").getextrema()[0] != 255:
+        image_rgba = image.convert("RGBA")
+        if image_rgba.getchannel("A").getextrema()[0] != 255:
             raise SyncError("Cleaner.icns has transparent padding")
+        if sha256_bytes(image_rgba.tobytes()) != expected_icon_hash:
+            raise SyncError("Cleaner.icns pixels do not match AppIcon-1024.png")
+    for brown_name in ("AppIconBrownDark.png", "AppIconBrownLight.png"):
+        brown_file = resources / brown_name
+        if brown_file.exists():
+            with Image.open(brown_file) as brown_image:
+                if sha256_bytes(brown_image.convert("RGBA").tobytes()) != sha256_bytes(
+                    Image.open(ASSETS / "AppIcon-1024.png").convert("RGBA").tobytes()
+                ):
+                    raise SyncError(f"{brown_name} was not replaced with the Cleaner icon")
     compact = Image.open(resources / "runner-mole.png")
     if compact.size != (178 * 6, 126):
         raise SyncError(f"unexpected runner-mole.png size: {compact.size}")
@@ -2160,8 +2208,8 @@ def release_notes(version: str, build: int, upstream: dict) -> str:
             f"Cleaner {version} (build {build})",
             f"基于 Mole {upstream['version']} ({upstream['build']}) 构建。",
             "",
-            "重要：修复了 v1.26.0-cleaner.5 (445005) 因构建写入未保留主程序执行权限（0600）导致无法启动的问题，并将验证器升级为强制检查可执行权限。已安装 445005 的用户请下载本次 DMG 覆盖安装。",
-            "包含补丁锚点预检、严格 arm64 裁剪、签名与 Helper 约束校验，以及草稿核验后再正式发布的更新流程加固。",
+            "本次更新修复应用覆盖安装后 Dock/Finder 图标可能因目录修改时间未更新而残留旧图标缓存的问题，并将 Mole 1.26 新增的棕色/浅色备选 App 图标（AppIconBrownDark/Light）统一替换为蓝月环星图标。",
+            "包含主程序执行权限强制检查、补丁锚点预检、严格 arm64 裁剪以及草稿核验后再正式发布的流程加固。",
             "",
             "首次安装请下载 DMG，把 Cleaner.app 拖到 Applications。",
             "本版本使用本机自签证书，没有 Apple Developer ID 公证；",

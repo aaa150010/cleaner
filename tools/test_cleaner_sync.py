@@ -718,3 +718,22 @@ class ExecutablePermissionTests(unittest.TestCase):
             # Replicate exact permission gate used in verify_app_bundle.
             with self.assertRaises(AssertionError):
                 assert exe.stat().st_mode & 0o755 == 0o755 and (exe.stat().st_mode & 0o777) == 0o755
+
+
+class BrandIconReplacementTests(unittest.TestCase):
+    def test_make_brand_assets_replaces_brown_icons_and_refreshes_mtime(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res = Path(tmp)
+            (res / "AppIconBrownDark.png").write_bytes(b"old-brown-dark")
+            (res / "AppIconBrownLight.png").write_bytes(b"old-brown-light")
+            cs.make_brand_assets(res, {})
+            expected = Image.open(cs.ASSETS / "AppIcon-1024.png").convert("RGBA").tobytes()
+            for name in ("AppIconBrownDark.png", "AppIconBrownLight.png", "mole-logo.png"):
+                with Image.open(res / name) as im:
+                    self.assertEqual(im.convert("RGBA").size, im.size)
+            self.assertEqual(Image.open(res / "AppIconBrownDark.png").convert("RGBA").tobytes(), expected)
+            self.assertEqual(Image.open(res / "AppIconBrownLight.png").convert("RGBA").tobytes(), expected)
+            cs.touch_bundle_mtime(res)
+            self.assertAlmostEqual(res.stat().st_mtime, __import__("time").time(), delta=10)
