@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import format_datetime
@@ -280,6 +281,24 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def network_proxy() -> str | None:
+    configured = os.environ.get("CLEANER_PROXY")
+    if configured:
+        return configured
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception:
+        return None
+    return proxies.get("https") or proxies.get("http")
+
+
+def git_network_args(args: list[str]) -> list[str]:
+    proxy = network_proxy()
+    if proxy and len(args) > 1 and args[0] == "git":
+        return ["git", "-c", f"http.proxy={proxy}", *args[1:]]
+    return args
 
 
 def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:
@@ -2007,17 +2026,32 @@ def verify_installed_app(app: Path = INSTALLED_APP) -> dict:
 
 
 def fetch_url_bytes(url: str) -> bytes:
-    result = run(
-        ["curl", "-fsSL", "--max-time", CURL_MAX_TIME, url],
-        check=False,
-        binary=True,
-    )
-    if result.returncode != 0:
-        stderr = (result.stderr or b"").decode("utf-8", errors="replace").strip()
-        raise SyncError(
-            f"curl failed for {url} ({result.returncode}): {stderr}"
+    attempts = [
+        ["curl", "-fsSL", "--connect-timeout", "8", "--max-time", CURL_MAX_TIME, url],
+    ]
+    proxy = network_proxy()
+    if proxy and not url.startswith(("http://127.0.0.1", "http://localhost")):
+        attempts.append(
+            [
+                "curl",
+                "-fsSL",
+                "--proxy",
+                proxy,
+                "--connect-timeout",
+                "8",
+                "--max-time",
+                CURL_MAX_TIME,
+                url,
+            ]
         )
-    return result.stdout
+    last_error = ""
+    for command in attempts:
+        result = run(command, check=False, binary=True, timeout=45)
+        if result.returncode == 0 and result.stdout:
+            return result.stdout
+        stderr = (result.stderr or b"").decode("utf-8", errors="replace").strip()
+        last_error = f"curl failed for {url} ({result.returncode}): {stderr}"
+    raise SyncError(last_error)
 
 
 def verify_public_feed(
@@ -2141,7 +2175,7 @@ def check_release_git_state(tag: str) -> str:
     status = run(["git", "status", "--porcelain"], cwd=ROOT).stdout.strip()
     if status:
         raise SyncError(f"working tree is not clean; commit and push first:\n{status}")
-    run(["git", "fetch", "origin", "main"], cwd=ROOT)
+    run(git_network_args(["git", "fetch", "origin", "main"]), cwd=ROOT)
     head = run(["git", "rev-parse", "HEAD"], cwd=ROOT).stdout.strip()
     origin_main = run(["git", "rev-parse", "origin/main"], cwd=ROOT).stdout.strip()
     if head != origin_main:
@@ -2150,7 +2184,9 @@ def check_release_git_state(tag: str) -> str:
     if local_tag.returncode == 0:
         raise SyncError(f"local git tag already exists: {tag}")
     remote_tag = run(
-        ["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}"], cwd=ROOT, check=False
+        git_network_args(["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}"]),
+        cwd=ROOT,
+        check=False,
     )
     if remote_tag.returncode == 0 and (remote_tag.stdout or "").strip():
         raise SyncError(f"remote git tag already exists: {tag}")

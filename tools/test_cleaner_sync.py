@@ -464,3 +464,30 @@ class PublishGuardTests(unittest.TestCase):
             cs.cleanup_draft_release("v1.26.0-cleaner.5")
             self.assertEqual(run_mock.call_count, 1)
             self.assertIn("view", run_mock.call_args_list[0].args[0])
+
+
+class NetworkProxyTests(unittest.TestCase):
+    def test_git_network_args_injects_proxy_only_for_git(self):
+        with mock.patch.object(cs, "network_proxy", return_value="http://127.0.0.1:7897"):
+            args = cs.git_network_args(["git", "fetch", "origin", "main"])
+            self.assertEqual(args[:4], ["git", "-c", "http.proxy=http://127.0.0.1:7897", "fetch"])
+            gh_args = cs.git_network_args(["gh", "release", "view"])
+            self.assertEqual(gh_args, ["gh", "release", "view"])
+        with mock.patch.object(cs, "network_proxy", return_value=None):
+            self.assertEqual(cs.git_network_args(["git", "fetch"]), ["git", "fetch"])
+
+    def test_fetch_url_bytes_falls_back_to_proxy_for_github(self):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            if "--proxy" in command:
+                return subprocess.CompletedProcess(command, 0, stdout=b"<xml/>", stderr=b"")
+            return subprocess.CompletedProcess(command, 28, stdout=b"", stderr=b"timeout")
+
+        with mock.patch.object(cs, "network_proxy", return_value="http://127.0.0.1:7897"), mock.patch.object(
+            cs, "run", side_effect=fake_run
+        ):
+            self.assertEqual(cs.fetch_url_bytes("https://github.com/a/b/file"), b"<xml/>")
+            self.assertEqual(len(calls), 2)
+            self.assertIn("--proxy", calls[1])

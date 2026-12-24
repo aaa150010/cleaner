@@ -70,6 +70,7 @@ python3 tools/cleaner_sync.py release --tag v<version>-cleaner.<revision>
 - 后续 `release --tag` 不重新构建，而是复用并复核同一批产物；上传前强制检查当前分支为 `main`、工作区干净且与 `origin/main` 一致，tag 与上游版本及 `PATCH_REVISION` 匹配，且远端不存在同名 tag 或 Release。
 - 正式发布先创建草稿 Release，核对远端资产数量、大小和 `appcast.xml` 字节无误后才转为正式版并设为 `latest`，随后验证公开 `appcast.xml` 与远端 ZIP 的 Ed25519 签名和 SHA-256。
 - 显式传入 `--draft` 或 `--prerelease` 时只创建对应状态的 Release，不会修改 `latest`。
+- 当 `github.com` 直连超时但 macOS 已配置 HTTP/HTTPS 系统代理时，发布前的 `git fetch`/`ls-remote` 和发布后的 `curl` 产物下载会自动回退使用系统代理；也可通过环境变量 `CLEANER_PROXY` 显式指定代理。
 
 发布 feed 固定为：
 
