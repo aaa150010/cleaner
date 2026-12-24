@@ -2,7 +2,7 @@
 
 Cleaner 是从本机已安装的 `/Applications/Mole.app` 派生出来的本地图形版应用。它复用 Mole 的原始 SwiftUI/AppKit 可执行文件、界面、交互和功能实现，只修改品牌、图标、Bundle/Helper 身份、Sparkle 更新源和会员限制。
 
-当前构建基于 Mole GUI `1.26.0 (445)`，产物安装到 `/Applications/Cleaner.app`。原版 Mole 保持只读，继续作为更新同步的上游来源。
+当前构建基于 Mole GUI `1.26.0 (445)`，当前发布构建号为 `445005`（`PATCH_REVISION` 为 `5`，构建号规则为上游构建号 × 1000 + `PATCH_REVISION`），产物安装到 `/Applications/Cleaner.app`。原版 Mole 保持只读，继续作为更新同步的上游来源。
 
 ## 已实现
 
@@ -19,9 +19,20 @@ Cleaner 是从本机已安装的 `/Applications/Mole.app` 派生出来的本地�
 - 生成独立 Sparkle Ed25519 密钥和本地 appcast。
 - 安装用户级同步器 `com.lwh.CleanerX.Sync`，监听 `/Applications/Mole.app`，在版本变化时自动重建 Cleaner、签名、打包并更新 `http://127.0.0.1:47832/appcast.xml`。
 
+## 运行环境与前置条件
+
+- macOS arm64（Apple Silicon），发布包仅包含 `arm64` 架构。
+- Xcode Command Line Tools（提供 `lipo`、`codesign`、`ditto`、`hdiutil`、`iconutil`、`openssl` 等工具）。
+- 系统 Python `/usr/bin/python3`（3.9+），已安装 `cryptography`、`macholib`、`Pillow`。
+- GitHub CLI `gh` 已登录账号 `aaa150010`，并已配置到 `https://github.com/aaa150010/cleaner` 的推送权限。
+- 本机已安装原版 `/Applications/Mole.app`，Bundle ID 为 `com.tw93.MoleApp`，签名 Team ID 为官方 `5EH69Y5X38`。
+- `~/Library/Application Support/CleanerSync/` 中保存自签证书和 Sparkle Ed25519 密钥。这些密钥一旦生成就不能重新生成，否则已安装用户的 Sparkle 更新签名会失效。`setup` 只在全新空目录初始化；只要关键文件部分缺失或证书/公钥彼此不一致就会拒绝执行并报错，必须先从备份恢复原状态。
+
 ## 文件
 
 - `tools/cleaner_sync.py`：身份初始化、反编译补丁、品牌资源替换、签名、Sparkle 归档、本地 feed、同步守护进程。
+- `tools/verify_cleaner.py`：统一的只读验证工具，支持已安装应用、本地发布产物和 GitHub 公开 feed 三种模式。
+- `tools/test_cleaner_sync.py`：基于 Python 标准库 `unittest` 的回归测试。
 - `Assets/AppIcon-1024.png`：1024 × 1024 的「蓝月环星」图标源图。深蓝底铺满四角，圆角由系统绘制，避免 Dock 叠加灰色外框。
 - `Assets/MoonRunner.png`：菜单栏透明动画序列，横排 10 帧，每帧 360 × 250。构建时从中提取默认 6 帧动画和静态图。
 
@@ -33,17 +44,32 @@ Cleaner 是从本机已安装的 `/Applications/Mole.app` 派生出来的本地�
 python3 tools/cleaner_sync.py setup
 python3 tools/cleaner_sync.py build --install
 python3 tools/cleaner_sync.py install-agent
-python3 tools/verify_cleaner.py
+python3 tools/verify_cleaner.py                # 校验 /Applications/Cleaner.app（只读静态检查，不启动应用）
+python3 tools/verify_cleaner.py --mode release # 校验 CleanerSync/release 中的 app/ZIP/DMG/appcast/manifest
+python3 tools/verify_cleaner.py --mode public  # 校验 GitHub latest appcast 及远端 ZIP 哈希和签名
+python3 -m unittest discover -s tools -p 'test_*.py' -v
 ```
 
 ## GitHub 发布
 
-发布构建只在本机运行，因为只有本机安装了原版 Mole。构建流程会生成 arm64 应用、DMG、Sparkle ZIP 和 appcast，然后上传到公开仓库的 Releases：
+发布构建只在本机运行，因为只有本机安装了原版 Mole。构建流程会生成 arm64 应用、DMG、Sparkle ZIP 和 appcast，然后上传到公开仓库的 Releases。
+
+发布示例（每次修改补丁行为先递增 `tools/cleaner_sync.py` 中的 `PATCH_REVISION`，两条 `release` 命令传同一个新 tag，切勿复用已发布的 tag）：
 
 ```bash
-python3 tools/cleaner_sync.py release --build-only
-python3 tools/cleaner_sync.py release --tag v1.26.0-cleaner.4
+python3 -m py_compile tools/cleaner_sync.py tools/verify_cleaner.py tools/test_cleaner_sync.py
+python3 tools/cleaner_sync.py release --build-only --tag v<version>-cleaner.<revision>
+python3 tools/verify_cleaner.py --mode release
+# 提交并推送 main 后执行（传同一个新 tag）：
+python3 tools/cleaner_sync.py release --tag v<version>-cleaner.<revision>
 ```
+
+发布流程保障：
+
+- `release --build-only` 在独立临时目录完成构建、签名、打包和完整验证，通过后才原子写入 `~/Library/Application Support/CleanerSync/release`，其中 `manifest.json` 记录各产物的大小和 SHA-256。
+- 后续 `release --tag` 不重新构建，而是复用并复核同一批产物；上传前强制检查当前分支为 `main`、工作区干净且与 `origin/main` 一致，tag 与上游版本及 `PATCH_REVISION` 匹配，且远端不存在同名 tag 或 Release。
+- 正式发布先创建草稿 Release，核对远端资产数量、大小和 `appcast.xml` 字节无误后才转为正式版并设为 `latest`，随后验证公开 `appcast.xml` 与远端 ZIP 的 Ed25519 签名和 SHA-256。
+- 显式传入 `--draft` 或 `--prerelease` 时只创建对应状态的 Release，不会修改 `latest`。
 
 发布 feed 固定为：
 
@@ -75,16 +101,22 @@ curl http://127.0.0.1:47832/appcast.xml
 
 ## 更新逻辑
 
-同步器轮询 `/Applications/Mole.app` 的版本号和构建号。检测到新版后：
+LaunchAgent `com.lwh.CleanerX.Sync` 直接运行本仓库的 `tools/cleaner_sync.py`（使用 `/usr/bin/python3`），移动或删除该仓库路径会导致同步服务无法运行。
 
-1. 验证原版 Mole 的 Bundle ID 和原始签名 Team ID。
-2. 复制原版到暂存区。
-3. 在原始 Mach-O 上重新应用 arm64 与 x86_64 最小补丁。
+同步器每 20 秒检查一次，满足以下任一条件时触发重建：上游 `/Applications/Mole.app` 的版本号、构建号变化，`PATCH_REVISION` 或脚本/图标资源输入指纹变化，或本地 appcast/ZIP 缺失、大小或哈希不匹配。
+
+触发重建后的步骤：
+
+1. 验证原版 Mole 的完整代码签名、Bundle ID 和官方签名 Team ID。
+2. 在独立临时目录快照复制原版，并在暂存副本上验证 arm64 与 x86_64 补丁锚点。
+3. 在原始 Mach-O 上应用补丁、严格替换旧 Bundle ID 与付费入口。
 4. 替换品牌、图标、本地化和 Helper 标识。
 5. 重新签名整个应用及嵌套组件。
-6. 生成 Sparkle ZIP 和 `appcast.xml`，原子更新本地 feed。
+6. 生成使用内容哈希命名的不可变 Sparkle ZIP，在临时目录完成验证后原子替换 `appcast.xml` 和 `preview12.xml`，切换成功后才清理不再引用的旧归档。
 
-如果新版 Mole 的许可证代码发生变化导致补丁签名不再匹配，同步器会停止发布并保留上一个可用版本，不会覆盖 Cleaner 的现有 feed。
+本地 profile 使用 `http://127.0.0.1:47832/` 更新源；release profile 的 `SUFeedURL` 使用公开 GitHub feed，二进制中的 preview 更新地址改为本机丢弃端口 `http://127.0.0.1:9/`（Cleaner 只发布 stable 通道，不启用 preview 通道）。
+
+如果新版 Mole 的许可证代码发生变化导致补丁签名不再匹配，或构建/验证任一步骤失败，同步器会停止并保留上一个可用版本，不会覆盖 Cleaner 的现有 feed。
 
 Cleaner 保留 Sparkle 原始更新界面，自动检查更新，但安装仍由用户确认。模拟版本测试已确认 Sparkle 能识别本地 feed 中的新构建并显示安装提示。
 

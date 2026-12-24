@@ -1,26 +1,22 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import base64
-import os
-import plistlib
-import subprocess
+import argparse
+import json
+import sys
 from pathlib import Path
-from xml.etree import ElementTree
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from PIL import Image
-
-
-APP = Path("/Applications/Cleaner.app")
-MOLE = Path("/Applications/Mole.app")
-STATE = Path.home() / "Library/Application Support/CleanerSync"
-FEED = STATE / "feed"
-KEYS = STATE / "keys"
-
-
-def run(args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, text=True, capture_output=True)
+from cleaner_sync import (
+    INSTALLED_APP,
+    RELEASE,
+    SOURCE_APP,
+    SyncError,
+    current_identity,
+    run,
+    verify_installed_app,
+    verify_public_feed,
+    verify_release_directory,
+)
 
 
 def check(condition: bool, message: str) -> None:
@@ -30,83 +26,74 @@ def check(condition: bool, message: str) -> None:
 
 
 def main() -> int:
-    check(APP.exists(), "Cleaner.app exists")
-    check(MOLE.exists(), "original Mole.app exists")
-    check(
-        run(["codesign", "--verify", "--deep", "--strict", str(APP)]).returncode == 0,
-        "Cleaner.app signature is valid",
+    parser = argparse.ArgumentParser(description="Static integrity checks for Cleaner builds")
+    parser.add_argument(
+        "--mode",
+        choices=("installed", "release", "public"),
+        default="installed",
+        help="installed (default): verify /Applications/Cleaner.app; release: verify STATE/release; public: verify GitHub latest feed",
     )
-    check(
-        run(["codesign", "--verify", "--deep", "--strict", str(MOLE)]).returncode == 0,
-        "original Mole.app signature is unchanged",
-    )
+    parser.add_argument("--release-dir", type=Path, default=RELEASE)
+    parser.add_argument("--app", type=Path, default=INSTALLED_APP)
+    args = parser.parse_args()
 
-    info = plistlib.loads((APP / "Contents/Info.plist").read_bytes())
-    check(info["CFBundleIdentifier"] == "com.lwh.CleanerX", "Cleaner Bundle ID")
-    check(info["CFBundleName"] == "Cleaner", "Cleaner display name")
-    check(str(info["CFBundleVersion"]).isdigit(), "Cleaner patch build")
-    profile = info.get("CleanerBuildProfile", "local")
-    if profile == "release":
-        check(
-            info["SUFeedURL"]
-            == "https://github.com/aaa150010/cleaner/releases/latest/download/appcast.xml",
-            "public Sparkle feed",
+    try:
+        if args.mode == "installed":
+            info = verify_installed_app(args.app)
+            check(args.app.is_dir(), "Cleaner.app exists")
+            check(SOURCE_APP.is_dir(), "original Mole.app exists")
+            check(
+                run(["codesign", "--verify", "--deep", "--strict", str(SOURCE_APP)]).returncode == 0,
+                "original Mole.app signature is unchanged",
+            )
+            check(info["arch"] == "arm64", "Cleaner.app is arm64-only")
+            check(True, f"Cleaner Bundle ID, Helper requirement and patches verified ({info['version']} build {info['build']})")
+            check(True, "installed static checks passed")
+            return 0
+
+        if args.mode == "release":
+            info = verify_release_directory(args.release_dir, identity=current_identity())
+            check(Path(info["zip"]).is_file(), f"release ZIP verified: {Path(info['zip']).name}")
+            check(Path(info["dmg"]).is_file(), f"release DMG verified: {Path(info['dmg']).name}")
+            check(True, f"appcast build and Ed25519 signature verified for build {info['build']}")
+            check(True, f"manifest SHA-256 and input fingerprint verified for tag {info['tag']}")
+            print("all release checks passed")
+            return 0
+
+        manifest_json = args.release_dir / "manifest.json"
+        if not manifest_json.is_file():
+            raise SystemExit("FAIL: manifest.json missing; run release --build-only first")
+        manifest = json.loads(manifest_json.read_text(encoding="utf-8"))
+        tag = manifest["tag"]
+        latest_info = run(
+            [
+                "gh",
+                "api",
+                "repos/aaa150010/cleaner/releases/latest",
+                "--jq",
+                "{tag_name,is_draft:.draft,is_prerelease:.prerelease}",
+            ],
+            check=False,
         )
-    else:
-        check(info["SUFeedURL"] == "http://127.0.0.1:47832/appcast.xml", "local Sparkle feed")
-    check(info["SUPublicEDKey"] == (KEYS / "sparkle_ed25519.pub").read_text().strip(), "Sparkle public key")
-    check(
-        "com.lwh.CleanerX.systemhelper" in info["SMPrivilegedExecutables"],
-        "Cleaner helper requirement",
-    )
-    icon = APP / "Contents/Resources/Cleaner.icns"
-    check(icon.is_file(), "Cleaner icon is present")
-    with Image.open(icon) as image:
-        check(
-            image.convert("RGBA").getchannel("A").getextrema()[0] == 255,
-            "Cleaner icon has no transparent padding",
+        check(latest_info.returncode == 0, "GitHub latest release metadata is reachable")
+        latest_data = json.loads(latest_info.stdout)
+        check(latest_data.get("tag_name") == tag, f"GitHub latest tag is {tag}")
+        check(not latest_data.get("is_draft") and not latest_data.get("is_prerelease"), "GitHub latest is a formal non-draft release")
+        meta = verify_public_feed(
+            manifest["build"],
+            expected_version=manifest["version"],
+            expected_tag=tag,
+            attempts=3,
         )
-
-    main_binary = (APP / "Contents/MacOS/Cleaner").read_bytes()
-    check(b"com.tw93.MoleApp" not in main_binary, "old bundle ID removed from main binary")
-    check(b"com.tw93.moleapp" not in main_binary, "old lowercase bundle ID removed")
-    check(b"https://mole.fit/api/checkout" not in main_binary, "checkout URL removed")
-    check(b"https://checkout.dodopayments.com" not in main_binary, "Dodo checkout URL removed")
-
-    helper = APP / "Contents/Library/LaunchServices/com.lwh.CleanerX.systemhelper"
-    check(helper.exists(), "renamed helper exists")
-    helper_requirement = run(["codesign", "-d", "-r-", str(helper)])
-    check(
-        "certificate root" in (helper_requirement.stdout + helper_requirement.stderr),
-        "helper has self-signed designated requirement",
-    )
-
-    appcast_path = (
-        STATE / "release/artifacts/appcast.xml" if profile == "release" else FEED / "appcast.xml"
-    )
-    appcast = ElementTree.parse(appcast_path)
-    version = appcast.findtext(".//sparkle:version", namespaces={"sparkle": "http://www.andymatuschak.org/xml-namespaces/sparkle"})
-    check(version == str(info["CFBundleVersion"]), "appcast build matches installed app")
-    enclosure = appcast.find(".//enclosure")
-    archive_name = Path(enclosure.attrib["url"]).name
-    archive = (
-        STATE / "release/artifacts" / archive_name
-        if profile == "release"
-        else FEED / archive_name
-    )
-    signature = enclosure.attrib["{http://www.andymatuschak.org/xml-namespaces/sparkle}edSignature"]
-    seed = base64.b64decode((KEYS / "sparkle_ed25519.seed").read_text().strip())
-    private_key = Ed25519PrivateKey.from_private_bytes(seed)
-    private_key.public_key().verify(base64.b64decode(signature), archive.read_bytes())
-    check(True, "Sparkle archive Ed25519 signature verifies")
-    check(int(enclosure.attrib["length"]) == archive.stat().st_size, "appcast archive length")
-
-    check(
-        run(["launchctl", "print", f"gui/{os.getuid()}/com.lwh.CleanerX.Sync"]).returncode == 0,
-        "Cleaner sync LaunchAgent is loaded",
-    )
-    print("all checks passed")
-    return 0
+        check(meta["build"] == manifest["build"], f"public appcast build is {meta['build']}")
+        check(meta["version"] == manifest["version"], f"public appcast version is {meta['version']}")
+        check(meta["url"].endswith(f"/{tag}/Cleaner-{manifest['version']}-{manifest['build']}-arm64.zip"), "public enclosure URL points to expected release ZIP")
+        check(True, "public ZIP download length, Ed25519 signature and SHA-256 match local release")
+        print("all public checks passed")
+        return 0
+    except SyncError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

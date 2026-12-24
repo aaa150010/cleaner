@@ -1,0 +1,466 @@
+from __future__ import annotations
+
+import base64
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import cleaner_sync as cs
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+
+class RedactAndRunTests(unittest.TestCase):
+    def test_redact_args_masks_password_flags_and_passin(self):
+        args = [
+            "security",
+            "unlock-keychain",
+            "-p",
+            "topsecret",
+            "/tmp/kc",
+            "-k",
+            "othersecret",
+            "-P",
+            "p12secret",
+            "-passout",
+            "pass:abc12345",
+        ]
+        redacted = cs.redact_args(args)
+        joined = " ".join(redacted)
+        for secret in ("topsecret", "othersecret", "p12secret", "abc12345"):
+            self.assertNotIn(secret, joined)
+        self.assertEqual(redacted.count("***"), 3)
+        self.assertEqual(redacted[-1], "pass:***")
+
+    def test_run_timeout_and_failure_do_not_leak_password(self):
+        with mock.patch.object(
+            cs.subprocess,
+            "run",
+            side_effect=cs.subprocess.TimeoutExpired(["security", "-p", "pw"], 10),
+        ):
+            with self.assertRaises(cs.SyncError) as ctx:
+                cs.run(["security", "-p", "supersecretvalue"], secrets=("supersecretvalue",))
+            self.assertNotIn("supersecretvalue", str(ctx.exception))
+
+        completed = cs.subprocess.CompletedProcess(
+            args=["security"], returncode=1, stdout="", stderr="bad password supersecretvalue"
+        )
+        with mock.patch.object(cs.subprocess, "run", return_value=completed):
+            with self.assertRaises(cs.SyncError) as ctx:
+                cs.run(
+                    ["security", "-p", "supersecretvalue"],
+                    secrets=("supersecretvalue",),
+                )
+            self.assertNotIn("supersecretvalue", str(ctx.exception))
+
+
+class IdentitySafetyTests(unittest.TestCase):
+    def test_setup_refuses_partial_identity_and_never_calls_openssl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with mock.patch.object(cs, "STATE", base), mock.patch.object(
+                cs, "SIGNING", base / "signing"
+            ), mock.patch.object(cs, "KEYS", base / "keys"), mock.patch.object(
+                cs, "FEED", base / "feed"
+            ), mock.patch.object(
+                cs, "BUILD_APP", base / "build/Cleaner.app"
+            ), mock.patch.object(
+                cs, "LOGS", base / "logs"
+            ):
+                cs.SIGNING.mkdir(parents=True)
+                seed_path = base / "keys/sparkle_ed25519.seed"
+                cs.KEYS.mkdir(parents=True)
+                seed_path.write_text(base64.b64encode(b"s" * 32).decode() + "\n")
+                (cs.SIGNING / "cert.pem").write_text("not-a-real-cert")
+
+                with mock.patch.object(cs, "run", wraps=cs.run) as run_mock:
+                    with self.assertRaises(cs.SyncError):
+                        cs.setup_identity()
+                    for call in run_mock.call_args_list:
+                        self.assertNotIn("openssl", call.args[0][0])
+
+    def test_verify_materials_rejects_mismatched_sparkle_public_key(self):
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            signing = base / "signing"
+            keys = base / "keys"
+            signing.mkdir()
+            keys.mkdir()
+            for name in cs.IDENTITY_STATE_FILES:
+                (signing / name).write_text("placeholder")
+            (keys / "sparkle_ed25519.seed").write_text(
+                base64.b64encode(b"a" * 32).decode() + "\n"
+            )
+            wrong_key = Ed25519PrivateKey.from_private_bytes(b"b" * 32).public_key().public_bytes(
+                encoding=Encoding.Raw, format=PublicFormat.Raw
+            )
+            (keys / "sparkle_ed25519.pub").write_text(
+                base64.b64encode(wrong_key).decode() + "\n"
+            )
+            with mock.patch.object(cs, "SIGNING", signing), mock.patch.object(
+                cs, "KEYS", keys
+            ), mock.patch.object(cs, "run") as run_mock, mock.patch.object(
+                cs, "_pem_public_der", return_value=b"same-pub"
+            ), mock.patch.object(
+                cs.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, b"p12data"),
+                    subprocess.CompletedProcess([], 0, b"der"),
+                    subprocess.CompletedProcess([], 0, b"der"),
+                ],
+            ):
+                def run_side_effect(args, **kwargs):
+                    if args[0] == "openssl":
+                        return subprocess.CompletedProcess(
+                            args, 0, stdout="SHA1 Fingerprint=AABBCCDD\n", stderr=""
+                        )
+                    return subprocess.CompletedProcess(
+                        args, 0, stdout="Matching identities\n 1) AABBCCDD", stderr=""
+                    )
+
+                run_mock.side_effect = run_side_effect
+                with self.assertRaises(cs.SyncError) as ctx:
+                    cs.verify_identity_materials()
+                self.assertIn("Sparkle seed and public key do not match", str(ctx.exception))
+            self.assertEqual(
+                base64.b64decode((keys / "sparkle_ed25519.pub").read_text().strip()),
+                wrong_key,
+            )
+
+
+class PatchAndArchitectureTests(unittest.TestCase):
+    def test_anchor_verification_rejects_missing_or_duplicate_needles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "fake-macho"
+            fake_exe.write_bytes(b"fake")
+            patterns = [
+                {"name": "p1", "arch": "arm64", "find": "aabb", "replace": "ccdd", "count": 1}
+            ]
+            fake_header = mock.Mock()
+            fake_header.header.cputype = 0x0100000C
+            fake_macho = mock.Mock(headers=[fake_header])
+            with mock.patch.object(cs, "MachO", return_value=fake_macho):
+                with mock.patch.object(cs, "count_pattern_in_arch", return_value=0):
+                    with self.assertRaises(cs.SyncError):
+                        cs.verify_patch_anchors(fake_exe, ("arm64",), patterns)
+                with mock.patch.object(cs, "count_pattern_in_arch", return_value=2):
+                    with self.assertRaises(cs.SyncError):
+                        cs.verify_patch_anchors(fake_exe, ("arm64",), patterns)
+                with mock.patch.object(cs, "count_pattern_in_arch", return_value=1):
+                    verified = cs.verify_patch_anchors(fake_exe, ("arm64",), patterns)
+                    self.assertEqual(verified, ["arm64:p1x1"])
+                with self.assertRaises(cs.SyncError):
+                    cs.verify_patch_anchors(fake_exe, ("x86_64",), patterns)
+
+    def test_replace_same_length_min_count_and_residual_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "bin"
+            target.write_bytes(b"com.tw93.MoleApp\x00other")
+            with self.assertRaises(cs.SyncError):
+                cs.replace_same_length(
+                    target,
+                    [(b"missing-url", b"same-len-xx")],
+                    min_counts={b"missing-url": 1},
+                )
+            self.assertEqual(target.read_bytes(), b"com.tw93.MoleApp\x00other")
+
+            with self.assertRaises(cs.SyncError):
+                cs.replace_same_length(
+                    target,
+                    [(b"other", b"xxxxx")],
+                    required=False,
+                    forbid_residual=(b"com.tw93.MoleApp",),
+                )
+
+            cs.replace_same_length(
+                target,
+                [(b"com.tw93.MoleApp", b"com.lwh.CleanerX")],
+                forbid_residual=(b"com.tw93.MoleApp",),
+            )
+            self.assertNotIn(b"com.tw93.MoleApp", target.read_bytes())
+
+    def test_verify_app_architectures_rejects_x86_64(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "Cleaner.app"
+            macos = app / "Contents/MacOS"
+            macos.mkdir(parents=True)
+            exe = macos / "Cleaner"
+            exe.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+            with mock.patch.object(cs, "run") as run_mock:
+                run_mock.return_value = subprocess.CompletedProcess([], 0, stdout="x86_64\n", stderr="")
+                with self.assertRaises(cs.SyncError):
+                    cs.verify_app_architectures(app, ["arm64"])
+                run_mock.return_value = subprocess.CompletedProcess([], 0, stdout="arm64\n", stderr="")
+                found = cs.verify_app_architectures(app, ["arm64"])
+                self.assertEqual(found, {"Contents/MacOS/Cleaner": ["arm64"]})
+
+    def test_thin_macho_rejects_fat_without_arm64(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "fat-x86"
+            target.write_bytes(b"\xca\xfe\xba\xbe" + b"\x00" * 32)
+            with mock.patch.object(cs, "run") as run_mock:
+                run_mock.return_value = subprocess.CompletedProcess([], 0, stdout="x86_64\n", stderr="")
+                with self.assertRaises(cs.SyncError):
+                    cs.thin_macho_to_arm64(target)
+
+
+class StringsFileTests(unittest.TestCase):
+    def test_utf16_xml_strings_preserve_bom_and_brand(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Localizable.strings"
+            value = {"app.name": "Mole", "license.buy": "购买会员"}
+            encoded = plistlib.dumps(value, fmt=plistlib.FMT_XML).decode("utf-8").replace(
+                'encoding="UTF-8"', 'encoding="UTF-16"'
+            ).encode("utf-16")
+            path.write_bytes(encoded)
+            cs.brand_strings_file(path)
+            out = path.read_bytes()
+            self.assertTrue(out.startswith(b"\xff\xfe"))
+            parsed = plistlib.loads(out)
+            self.assertEqual(parsed["app.name"], "Cleaner")
+            self.assertEqual(parsed["license.buy"], "")
+
+    def test_openstep_strings_supported_in_utf16_and_utf8(self):
+        for encoding in ("utf-16", "utf-8"):
+            with self.subTest(encoding=encoding), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "Localizable.strings"
+                text = '"hello" = "Mole";\n"license.title" = "会员";\n'
+                path.write_bytes(text.encode(encoding))
+                cs.brand_strings_file(path)
+                out = path.read_bytes().decode(encoding)
+                self.assertIn('"hello" = "Cleaner";', out)
+                self.assertIn('"license.title" = "";', out)
+
+    def test_garbage_nonempty_strings_file_is_not_cleared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Localizable.strings"
+            original = b"\x00\x01\xffgarbage-unstructured-content\xfe\xfd"
+            path.write_bytes(original)
+            with self.assertRaises(cs.SyncError):
+                cs.brand_strings_file(path)
+            self.assertEqual(path.read_bytes(), original)
+
+
+class AtomicAndRebuildTests(unittest.TestCase):
+    def test_atomic_replace_dir_restores_backup_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dest = base / "Cleaner.app"
+            dest.mkdir()
+            (dest / "marker").write_text("old-version")
+            src = base / "missing-source.app"
+            with self.assertRaises(OSError):
+                cs.atomic_replace_dir(src, dest)
+            self.assertTrue(dest.is_dir())
+            self.assertEqual((dest / "marker").read_text(), "old-version")
+
+    def test_needs_rebuild_detects_fingerprint_archive_and_appcast_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            feed = base / "feed"
+            feed.mkdir()
+            state_dir = base
+            archive = feed / "Cleaner-1.26.0-445005-abc.zip"
+            archive.write_bytes(b"zip-payload")
+            build = 445005
+            sig = "sig"
+            appcast = cs.make_appcast("1.26.0", build, archive.name, sig, archive.stat().st_size, feed_url="http://127.0.0.1:47832/appcast.xml")
+            (feed / "appcast.xml").write_text(appcast, encoding="utf-8")
+            fingerprint = {"digest": "fp-current", "files": {}}
+            state = {
+                "version": "1.26.0",
+                "upstream_build": 445,
+                "build": build,
+                "patch_revision": 5,
+                "archive": archive.name,
+                "archive_size": archive.stat().st_size,
+                "archive_sha256": cs.sha256_file(archive),
+                "input_fingerprint": "fp-current",
+            }
+            (state_dir / "state.json").write_text(json.dumps(state))
+
+            with mock.patch.object(cs, "STATE", state_dir), mock.patch.object(
+                cs, "FEED", feed
+            ), mock.patch.object(
+                cs, "SOURCE_APP", base / "Mole.app"
+            ), mock.patch.object(
+                cs, "upstream_metadata", return_value={"version": "1.26.0", "build": 445, "revision": ""}
+            ), mock.patch.object(
+                cs, "input_fingerprint", return_value=fingerprint
+            ):
+                self.assertFalse(cs.needs_rebuild())
+                archive.write_bytes(b"tampered-zip!!")
+                self.assertTrue(cs.needs_rebuild())
+                archive.write_bytes(b"zip-payload")
+                self.assertFalse(cs.needs_rebuild())
+                (feed / "appcast.xml").unlink()
+                self.assertTrue(cs.needs_rebuild())
+                (feed / "appcast.xml").write_text(appcast, encoding="utf-8")
+                fingerprint["digest"] = "fp-changed"
+                self.assertTrue(cs.needs_rebuild())
+
+    def test_realtime_patches_match_expected_license_instructions_on_temp_copy(self):
+        if not Path("/Applications/Mole.app/Contents/MacOS/Mole").is_file():
+            self.skipTest("Mole is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            thin = Path(tmp) / "Mole-arm64"
+            cs.run(["lipo", "/Applications/Mole.app/Contents/MacOS/Mole", "-thin", "arm64", "-output", str(thin)])
+            verified = cs.verify_patch_anchors(thin, ("arm64",))
+            self.assertEqual(len(verified), 11)
+
+
+class SignatureAndTagTests(unittest.TestCase):
+    def test_appcast_signature_verification_and_tamper_detection(self):
+        private = Ed25519PrivateKey.generate()
+        public = private.public_key().public_bytes(
+            encoding=Encoding.Raw, format=PublicFormat.Raw,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "Cleaner.zip"
+            archive.write_bytes(b"archive-content")
+            sig = base64.b64encode(private.sign(archive.read_bytes())).decode()
+            pub_b64 = base64.b64encode(public).decode()
+            xml = cs.make_appcast(
+                "1.26.0", 445005, archive.name, sig, archive.stat().st_size,
+                download_url=f"https://github.com/aaa150010/cleaner/releases/download/v1.26.0-cleaner.5/{archive.name}",
+            )
+            meta = cs.parse_and_verify_appcast(
+                xml.encode("utf-8"),
+                expected_version="1.26.0",
+                expected_build=445005,
+                expected_url=f"https://github.com/aaa150010/cleaner/releases/download/v1.26.0-cleaner.5/{archive.name}",
+                expected_length=archive.stat().st_size,
+                public_key_b64=pub_b64,
+                archive_path=archive,
+            )
+            self.assertEqual(meta["build"], 445005)
+            archive.write_bytes(b"tampered-content")
+            with self.assertRaises(cs.SyncError):
+                cs.verify_archive_signature(pub_b64, sig, archive)
+
+    def test_tag_format_and_git_prechecks(self):
+        self.assertEqual(cs.expected_release_tag("1.26.0", 5), "v1.26.0-cleaner.5")
+
+        def fake_run(args, **kwargs):
+            joined = " ".join(args)
+            outputs = {
+                "git rev-parse --abbrev-ref HEAD": "main\n",
+                "git status --porcelain": " M tools/cleaner_sync.py\n",
+                "git rev-parse HEAD": "abc123\n",
+            }
+            return subprocess.CompletedProcess(args, 0, stdout=outputs.get(joined, ""), stderr="")
+
+        with mock.patch.object(cs, "run", side_effect=fake_run):
+            with self.assertRaises(cs.SyncError) as ctx:
+                cs.check_release_git_state("v1.26.0-cleaner.5")
+            self.assertIn("working tree is not clean", str(ctx.exception))
+
+
+class AssetSpecTests(unittest.TestCase):
+    def test_png_assets_keep_expected_dimensions_and_alpha(self):
+        from PIL import Image
+
+        with Image.open(cs.ASSETS / "AppIcon-1024.png") as icon:
+            self.assertEqual(icon.size, (1024, 1024))
+            self.assertEqual(icon.convert("RGBA").getchannel("A").getextrema()[0], 255)
+        with Image.open(cs.ASSETS / "MoonRunner.png") as sheet:
+            self.assertEqual(sheet.size, (3600, 250))
+            self.assertEqual(sheet.mode, "RGBA")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class PublishGuardTests(unittest.TestCase):
+    def test_publish_reuses_prebuilt_and_cleans_draft_on_verification_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release_dir = Path(tmp)
+            artifacts = release_dir / "artifacts"
+            artifacts.mkdir()
+            for name in ("a.dmg", "a.zip", "appcast.xml"):
+                (artifacts / name).write_bytes(b"payload")
+            manifest = {
+                "tag": "v1.26.0-cleaner.5",
+                "version": "1.26.0",
+                "upstream_version": "1.26.0",
+                "upstream_build": 445,
+                "build": 445005,
+                "patch_revision": 5,
+                "input_fingerprint": "fp",
+            }
+            (release_dir / "manifest.json").write_text(json.dumps(manifest))
+            verified = {
+                "tag": "v1.26.0-cleaner.5",
+                "version": "1.26.0",
+                "build": 445005,
+                "dmg": str(artifacts / "a.dmg"),
+                "zip": str(artifacts / "a.zip"),
+                "appcast": str(artifacts / "appcast.xml"),
+            }
+
+            calls = []
+
+            def fake_run(args, **kwargs):
+                calls.append(list(args))
+                return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+
+            with mock.patch.object(cs, "RELEASE", release_dir), mock.patch.object(
+                cs, "check_release_git_state", return_value="abc123"
+            ), mock.patch.object(
+                cs, "verify_release_directory", return_value=verified
+            ), mock.patch.object(
+                cs, "input_fingerprint", return_value={"digest": "fp"}
+            ), mock.patch.object(
+                cs, "release_notes", return_value="notes"
+            ), mock.patch.object(
+                cs, "run", side_effect=fake_run
+            ), mock.patch.object(
+                cs,
+                "verify_remote_assets",
+                side_effect=cs.SyncError("remote asset size mismatch"),
+            ), mock.patch.object(
+                cs, "cleanup_draft_release"
+            ) as cleanup_mock:
+                with self.assertRaises(cs.SyncError) as ctx:
+                    cs.publish_release("v1.26.0-cleaner.5", {})
+                self.assertIn("draft verification failed", str(ctx.exception))
+                cleanup_mock.assert_called_once_with("v1.26.0-cleaner.5")
+                self.assertFalse(any("edit" in c and "--draft=false" in c for c in calls))
+
+    def test_publish_rejects_fingerprint_mismatch_before_any_gh_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release_dir = Path(tmp)
+            manifest = {"tag": "v1.26.0-cleaner.5", "input_fingerprint": "old-fp"}
+            (release_dir / "manifest.json").write_text(json.dumps(manifest))
+            with mock.patch.object(cs, "RELEASE", release_dir), mock.patch.object(
+                cs, "check_release_git_state", return_value="abc123"
+            ), mock.patch.object(
+                cs,
+                "verify_release_directory",
+                return_value={"tag": "v1.26.0-cleaner.5"},
+            ), mock.patch.object(
+                cs, "input_fingerprint", return_value={"digest": "new-fp"}
+            ), mock.patch.object(cs, "run") as run_mock:
+                with self.assertRaises(cs.SyncError):
+                    cs.publish_release("v1.26.0-cleaner.5", {})
+                run_mock.assert_not_called()
+
+    def test_cleanup_draft_release_never_deletes_formal_release(self):
+        with mock.patch.object(
+            cs,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, stdout='{"isDraft": false}', stderr=""),
+        ) as run_mock:
+            cs.cleanup_draft_release("v1.26.0-cleaner.5")
+            self.assertEqual(run_mock.call_count, 1)
+            self.assertIn("view", run_mock.call_args_list[0].args[0])

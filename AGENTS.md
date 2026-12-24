@@ -12,11 +12,16 @@
 4. 运行语法检查并构建 arm64 发布包：
 
    ```bash
-   python3 -m py_compile tools/cleaner_sync.py tools/verify_cleaner.py
+   python3 -m py_compile tools/cleaner_sync.py tools/verify_cleaner.py tools/test_cleaner_sync.py
    python3 tools/cleaner_sync.py release --build-only --tag v<version>-cleaner.<revision>
    ```
 
-5. 验证 arm64 二进制、签名、Helper 约束、公开 feed、DMG 内容、Sparkle ZIP 与 Ed25519 签名，以及版本/构建号。
+5. 验证 arm64 二进制、签名、Helper 约束、DMG 内容、Sparkle ZIP 与 Ed25519 签名、manifest 哈希，以及版本/构建号：
+
+   ```bash
+   python3 tools/verify_cleaner.py --mode release
+   ```
+
 6. 先提交并推送本仓库的代码、资源和文档更新到 `main`，再发布 GitHub Release，确保 tag 指向包含本次补丁锚点的提交。
 7. 发布并上传 DMG、ZIP 和 `appcast.xml`：
 
@@ -24,8 +29,19 @@
    python3 tools/cleaner_sync.py release --tag v<version>-cleaner.<revision>
    ```
 
-8. 发布后重新验证 `https://github.com/aaa150010/cleaner/releases/latest/download/appcast.xml`，确认它为最新正式版且构建号正确。
-9. 将本次发布产出的 DMG 安装到本机 `/Applications/Cleaner.app`，移除下载隔离属性。不要启动 Cleaner 或代替用户验证。
+8. 发布后重新验证 `https://github.com/aaa150010/cleaner/releases/latest/download/appcast.xml`，确认它为最新正式版且构建号正确：
+
+   ```bash
+   python3 tools/verify_cleaner.py --mode public
+   ```
+
+   该命令同时确认公开 `appcast.xml` 为最新正式版、构建号正确且远端 ZIP 哈希/签名匹配。
+9. 将本次发布产出的 DMG 安装到本机 `/Applications/Cleaner.app`，移除下载隔离属性。不要启动 Cleaner 或代替用户验证。安装后可运行只读静态检查（不启动 Cleaner）：
+
+   ```bash
+   python3 tools/verify_cleaner.py
+   ```
+
 10. 重启本机同步器以加载最新脚本并确认无报错：
 
     ```bash
@@ -36,7 +52,7 @@
 
 ## 发布规则
 
-- GitHub 仓库只提交构建脚本、龙图标、说明文档和 `AGENTS.md`。
+- GitHub 仓库只提交构建脚本、蓝月环星图标、菜单栏动画资源、说明文档和 `AGENTS.md`。
 - 禁止提交 `/Applications/Mole.app`、完整反编译工程、签名证书、Sparkle 私钥或本机 `~/Library/Application Support/CleanerSync/`。
 - 自签签名身份与 Sparkle 密钥必须长期保留在本机状态目录，不能重新生成，否则已有用户的 Sparkle 更新签名会失效。
 - 发布只在安装了原版 Mole 的本机执行，不使用 GitHub Actions。

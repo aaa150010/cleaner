@@ -4,13 +4,14 @@ from __future__ import annotations
 import argparse
 import base64
 import fcntl
+import hashlib
 import json
 import os
 import plistlib
 import re
-import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -20,9 +21,14 @@ from email.utils import format_datetime
 from contextlib import contextmanager
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from macholib.MachO import MachO
 from PIL import Image
 
@@ -56,14 +62,164 @@ LOCAL_TEAM = "CLEANERDEV"
 CERT_CN = "Cleaner Local Code Signing"
 FEED_PORT = 47832
 FEED_BASE = f"http://127.0.0.1:{FEED_PORT}"
-PATCH_REVISION = int(os.environ.get("CLEANER_PATCH_REVISION", "4"))
+PATCH_REVISION = int(os.environ.get("CLEANER_PATCH_REVISION", "5"))
 GITHUB_REPO = "aaa150010/cleaner"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 PUBLIC_FEED_URL = f"{GITHUB_REPO_URL}/releases/latest/download/appcast.xml"
+UPSTREAM_BUNDLE_ID = "com.tw93.MoleApp"
+UPSTREAM_TEAM_ID = "5EH69Y5X38"
+MINIMUM_SYSTEM_VERSION = "14.0"
+DEFAULT_COMMAND_TIMEOUT = 300
+CURL_MAX_TIME = "30"
+LOCAL_PREVIEW_FEED_URL = f"{FEED_BASE}/preview12.xml"
+RELEASE_PREVIEW_PLACEHOLDER = b"http://127.0.0.1:9/"
+UPSTREAM_PREVIEW_URL = b"https://mole.fit/appcast-preview.xml"
+SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+
+MAIN_PATTERNS = [
+    {
+        "name": "license_gate_licensed",
+        "find": "0840805268e20079",
+        "replace": "2800805268e20079",
+    },
+    {
+        "name": "license_gate_licensed_refresh",
+        "find": "e9179f1a09c10139",
+        "replace": "2900805209c10139",
+    },
+    {
+        "name": "license_gate_official",
+        "find": "48008052e8c60139",
+        "replace": "28008052e8c60139",
+    },
+    {
+        "name": "license_gate_official_verdict",
+        "find": "7f07007181030054",
+        "replace": "3b00805281030054",
+    },
+    {
+        "name": "license_status_setter",
+        "find": "f85fbca9f65701a9f44f02a9fd7b03a9fdc30091ff4301d1f30300aa000080d2e42e009475000090b532149108805ff8082140f9e90308aa107500d0106646f9",
+        "replace": "c0035fd6f65701a9f44f02a9fd7b03a9fdc30091ff4301d1f30300aa000080d2e42e009475000090b532149108805ff8082140f9e90308aa107500d0106646f9",
+    },
+    {
+        "name": "x86_license_gate_licensed",
+        "arch": "x86_64",
+        "find": "0f944070488d3d18000000",
+        "replace": "c6407001488d3d18000000",
+    },
+    {
+        "name": "x86_license_gate_official",
+        "arch": "x86_64",
+        "find": "75644d8d665841c6457101",
+        "replace": "90904d8d665841c6457101",
+    },
+    {
+        "name": "x86_license_status_setter",
+        "arch": "x86_64",
+        "find": "554889e54157415641554154534883ec584889fb31ffe885d10000",
+        "replace": "c34889e54157415641554154534883ec584889fb31ffe885d10000",
+    },
+    {
+        "name": "settings_license_action_noop",
+        "find": "a0ffffd000b02c9101feffd021803a91c718cb17",
+        "replace": "a0ffffd000b02c9101feffd021803a91c0035fd6",
+    },
+    {
+        "name": "onboarding_completed_default",
+        "find": "020141b200008052610280d20100faf2030080d278812494",
+        "replace": "020141b220008052610280d20100faf2030080d278812494",
+    },
+    {
+        "name": "onboarding_completed_default_view",
+        "find": "020141b200008052610280d20100faf2030080d2e96c2494",
+        "replace": "020141b220008052610280d20100faf2030080d2e96c2494",
+    },
+    {
+        "name": "onboarding_completed_default_view_2",
+        "find": "020141b200008052610280d20100faf2030080d292772294",
+        "replace": "020141b220008052610280d20100faf2030080d292772294",
+    },
+    {
+        "name": "onboarding_completed_default_settings",
+        "find": "020141b200008052030080d27d781894",
+        "replace": "020141b220008052030080d27d781894",
+    },
+    {
+        "name": "runner_renderer_not_template",
+        "find": "e0031aaa220080527a0f2694",
+        "replace": "e0031aaa020080527a0f2694",
+    },
+]
+
+MAIN_ID_REPLACEMENTS = [
+    (b"com.tw93.MoleApp.systemhelper", b"com.lwh.CleanerX.systemhelper"),
+    (b"com.tw93.moleapp.systemhelper", b"com.lwh.cleanerx.systemhelper"),
+    (b"com.tw93.MoleApp", b"com.lwh.CleanerX"),
+    (b"com.tw93.moleapp", b"com.lwh.cleanerx"),
+    (b"com.tw93.Mole", b"com.lwh.clean"),
+    (b"com.tw93.mole", b"com.lwh.clean"),
+]
+
+MAIN_ENDPOINT_REPLACEMENTS = [
+    (b"https://mole.fit/api/checkout", b"http://127.0.0.1:47832/closed"),
+    (b"https://mole.fit/purchase", b"http://127.0.0.1:47832/no"),
+    (
+        b"https://checkout.dodopayments.com/buy/pdt_0NeAQjL4YEqzkukadjRUT",
+        b"http://127.0.0.1:47832/" + b"x" * 40,
+    ),
+]
+
+HELPER_ID_REPLACEMENTS = [
+    (b"com.tw93.MoleApp.systemhelper", b"com.lwh.CleanerX.systemhelper"),
+    (b"com.tw93.moleapp.systemhelper", b"com.lwh.cleanerx.systemhelper"),
+    (b"com_tw93_MoleApp_systemhelper", b"com_lwh_CleanerX_systemhelper"),
+    (b"com.tw93.MoleApp", b"com.lwh.CleanerX"),
+    (b"com.tw93.moleapp", b"com.lwh.cleanerx"),
+    (b"com.tw93.Mole", b"com.lwh.clean"),
+    (b"com.tw93.mole", b"com.lwh.clean"),
+    (b"5EH69Y5X38", b"CLEANERDEV"),
+]
+
+FORBIDDEN_BINARY_STRINGS = [
+    b"com.tw93.MoleApp",
+    b"com.tw93.moleapp",
+    b"https://mole.fit/appcast-preview.xml",
+    b"https://mole.fit/api/checkout",
+    b"https://mole.fit/purchase",
+    b"https://checkout.dodopayments.com/buy/pdt_0NeAQjL4YEqzkukadjRUT",
+]
 
 
 class SyncError(RuntimeError):
     pass
+
+
+def redact_args(args: list[str]) -> list[str]:
+    redacted: list[str] = []
+    redact_next = False
+    for arg in args:
+        if redact_next:
+            redacted.append("***")
+            redact_next = False
+            continue
+        if arg in ("-p", "-k", "-P"):
+            redacted.append(arg)
+            redact_next = True
+        elif arg.startswith("pass:"):
+            redacted.append("pass:***")
+        else:
+            redacted.append(arg)
+    return redacted
+
+
+def redact_text(text: str, secrets: tuple[str, ...] = ()) -> str:
+    result = text
+    for secret in secrets:
+        if secret and len(secret) >= 4:
+            result = result.replace(secret, "***")
+    result = re.sub(r"(pass:)[^\s'\"]+", r"\1***", result)
+    return result
 
 
 def log(message: str) -> None:
@@ -82,20 +238,78 @@ def run(
     capture: bool = True,
     cwd: Path | None = None,
     input_text: str | None = None,
+    timeout: int | float = DEFAULT_COMMAND_TIMEOUT,
+    secrets: tuple[str, ...] = (),
+    binary: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
-        args,
-        check=False,
-        cwd=cwd,
-        text=True,
-        input=input_text,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.PIPE if capture else None,
-    )
+    try:
+        result = subprocess.run(
+            args,
+            check=False,
+            cwd=cwd,
+            text=not binary,
+            input=input_text,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        cmd_label = " ".join(redact_args(args))
+        raise SyncError(f"{cmd_label} timed out after {timeout}s") from exc
     if check and result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip()
-        raise SyncError(f"{' '.join(args)} failed ({result.returncode}): {detail}")
+        raw_detail = result.stderr or result.stdout or ""
+        detail = (
+            raw_detail.decode("utf-8", errors="replace")
+            if isinstance(raw_detail, bytes)
+            else raw_detail
+        ).strip()
+        detail = redact_text(detail, secrets)
+        raise SyncError(
+            f"{' '.join(redact_args(args))} failed ({result.returncode}): {detail}"
+        )
     return result
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            temp_path.chmod(mode)
+        os.replace(temp_path, path)
+    except BaseException:
+        if temp_path.exists():
+            temp_path.unlink()
+        raise
+
+
+def atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
+
+
+def atomic_write_json(path: Path, value: dict, mode: int | None = None) -> None:
+    atomic_write_text(
+        path,
+        json.dumps(value, indent=2, ensure_ascii=False) + "\n",
+        mode=mode,
+    )
 
 
 def ensure_dirs() -> None:
@@ -120,7 +334,12 @@ def read_plist(path: Path) -> dict:
 
 
 def write_plist(path: Path, value: dict) -> None:
-    path.write_bytes(plistlib.dumps(value, fmt=plistlib.FMT_XML, sort_keys=False))
+    mode = path.stat().st_mode & 0o777 if path.exists() else None
+    atomic_write_bytes(
+        path,
+        plistlib.dumps(value, fmt=plistlib.FMT_XML, sort_keys=False),
+        mode=mode,
+    )
 
 
 def macho_sections(header):
@@ -146,28 +365,55 @@ FAT_MACHO_MAGICS = {
     b"\xca\xfe\xba\xbf",
     b"\xbf\xba\xfe\xca",
 }
+MACHO_THIN_MAGICS = {
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+}
+
+
+def is_macho_file(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    with path.open("rb") as handle:
+        magic = handle.read(4)
+    return magic in FAT_MACHO_MAGICS or magic in MACHO_THIN_MAGICS
 
 
 def thin_macho_to_arm64(path: Path) -> bool:
     with path.open("rb") as handle:
         magic = handle.read(4)
     if magic not in FAT_MACHO_MAGICS:
+        if magic not in MACHO_THIN_MAGICS:
+            return False
+        archs = run(["lipo", "-archs", str(path)]).stdout.split()
+        if archs != ["arm64"]:
+            raise SyncError(
+                f"thin Mach-O {path} has unsupported architectures: {archs}"
+            )
         return False
     archs = run(["lipo", "-archs", str(path)]).stdout.split()
-    if "arm64" not in archs or "x86_64" not in archs:
-        return False
-    temporary = path.with_name(path.name + ".arm64")
+    if "arm64" not in archs:
+        raise SyncError(f"fat Mach-O {path} has no arm64 slice: {archs}")
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.arm64.", dir=str(path.parent))
+    os.close(fd)
+    temporary = Path(temp_name)
     mode = path.stat().st_mode
-    run(["lipo", str(path), "-thin", "arm64", "-output", str(temporary)])
-    temporary.chmod(mode)
-    temporary.replace(path)
+    try:
+        run(["lipo", str(path), "-thin", "arm64", "-output", str(temporary)])
+        temporary.chmod(mode)
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
     return True
 
 
 def thin_app_to_arm64(app: Path) -> list[str]:
     thinned = []
     for path in sorted(app.rglob("*")):
-        if path.is_symlink() or not path.is_file():
+        if not is_macho_file(path):
             continue
         try:
             if thin_macho_to_arm64(path):
@@ -176,15 +422,90 @@ def thin_app_to_arm64(app: Path) -> list[str]:
             raise
         except Exception as exc:
             raise SyncError(f"failed to thin {path}: {exc}") from exc
-    if not thinned:
-        raise SyncError("no fat Mach-O files were thinned to arm64")
     return thinned
 
 
+def verify_app_architectures(app: Path, expected: list[str] | None = None) -> dict[str, list[str]]:
+    target = ["arm64"] if expected is None else expected
+    found: dict[str, list[str]] = {}
+    for path in sorted(app.rglob("*")):
+        if not is_macho_file(path):
+            continue
+        archs = run(["lipo", "-archs", str(path)]).stdout.split()
+        if sorted(archs) != sorted(target):
+            raise SyncError(
+                f"unexpected architectures for {path.relative_to(app)}: {archs}, expected {target}"
+            )
+        found[str(path.relative_to(app))] = archs
+    if "Contents/MacOS/Cleaner" not in found and not (
+        app / "Contents/MacOS/Mole"
+    ).exists():
+        raise SyncError(f"main executable not found in {app}")
+    return found
+
+
+def count_pattern_in_arch(
+    data: bytes | bytearray, macho: MachO, arch: str, needle: bytes
+) -> int:
+    expected_cputype = 0x0100000C if arch == "arm64" else 0x01000007
+    matches = 0
+    for header in macho.headers:
+        if header.header.cputype != expected_cputype:
+            continue
+        for section in macho_sections(header):
+            if section_name(section) != "__text":
+                continue
+            start = section_file_offset(header, section)
+            blob = bytes(data[start : start + section.size])
+            cursor = 0
+            while True:
+                found = blob.find(needle, cursor)
+                if found < 0:
+                    break
+                matches += 1
+                cursor = found + 1
+    return matches
+
+
+def verify_patch_anchors(
+    executable: Path,
+    arches: tuple[str, ...] = ("arm64", "x86_64"),
+    patterns: list[dict] | None = None,
+) -> list[str]:
+    data = executable.read_bytes()
+    macho = MachO(str(executable))
+    available = {
+        "arm64": any(h.header.cputype == 0x0100000C for h in macho.headers),
+        "x86_64": any(h.header.cputype == 0x01000007 for h in macho.headers),
+    }
+    source_patterns = MAIN_PATTERNS if patterns is None else patterns
+    verified: list[str] = []
+    for arch in arches:
+        if not available.get(arch, False):
+            raise SyncError(f"{executable} is missing required architecture {arch}")
+        for pattern in source_patterns:
+            if pattern.get("arch", "arm64") != arch:
+                continue
+            needle = bytes.fromhex(pattern["find"])
+            replacement = bytes.fromhex(pattern["replace"])
+            if len(needle) != len(replacement):
+                raise SyncError(f"pattern replacement length mismatch: {pattern['name']}")
+            expected = pattern.get("count", 1)
+            found = count_pattern_in_arch(data, macho, arch, needle)
+            if found != expected:
+                raise SyncError(
+                    f"{arch}:{pattern['name']} anchor mismatch: expected {expected}, found {found}"
+                )
+            verified.append(f"{arch}:{pattern['name']}x{found}")
+    return verified
+
+
 def patch_macho_patterns(path: Path, patterns: list[dict]) -> list[str]:
-    data = bytearray(path.read_bytes())
+    original = path.read_bytes()
+    data = bytearray(original)
     macho = MachO(str(path))
     applied: list[str] = []
+    edits: list[tuple[int, bytes]] = []
     for header in macho.headers:
         arch = (
             "arm64"
@@ -208,7 +529,7 @@ def patch_macho_patterns(path: Path, patterns: list[dict]) -> list[str]:
             matches: list[int] = []
             for section in text_sections:
                 start = section_file_offset(header, section)
-                blob = bytes(data[start : start + section.size])
+                blob = original[start : start + section.size]
                 cursor = 0
                 while True:
                     found = blob.find(needle, cursor)
@@ -222,14 +543,21 @@ def patch_macho_patterns(path: Path, patterns: list[dict]) -> list[str]:
                     f"{pattern['name']}: expected {expected} match(es), found {len(matches)}"
                 )
             for offset in matches:
-                data[offset : offset + len(replacement)] = replacement
+                edits.append((offset, replacement))
             applied.append(f"{arch}:{pattern['name']}x{len(matches)}")
-    path.write_bytes(data)
+    for offset, replacement in edits:
+        data[offset : offset + len(replacement)] = replacement
+    atomic_write_bytes(path, bytes(data))
     return applied
 
 
 def replace_same_length(
-    path: Path, replacements: list[tuple[bytes, bytes]], *, required: bool = True
+    path: Path,
+    replacements: list[tuple[bytes, bytes]],
+    *,
+    required: bool = True,
+    min_counts: dict[bytes, int] | None = None,
+    forbid_residual: tuple[bytes, ...] = (),
 ) -> int:
     data = path.read_bytes()
     total = 0
@@ -237,36 +565,183 @@ def replace_same_length(
         if len(old) != len(new):
             raise SyncError(f"replacement length mismatch: {old!r} -> {new!r}")
         count = data.count(old)
-        if required and count == 0:
+        minimum = (
+            min_counts[old]
+            if min_counts is not None and old in min_counts
+            else (1 if required else 0)
+        )
+        if count < minimum:
             raise SyncError(f"missing replacement target {old.decode(errors='replace')}")
         data = data.replace(old, new)
         total += count
+    for forbidden in forbid_residual:
+        residual = data.count(forbidden)
+        if residual:
+            raise SyncError(
+                f"unexpected residual {forbidden.decode(errors='replace')} ({residual} occurrences)"
+            )
     path.write_bytes(data)
     return total
 
 
-def current_identity() -> dict:
-    cert = SIGNING / "cert.pem"
+IDENTITY_STATE_FILES = (
+    "cert.pem",
+    "key.pem",
+    "cert.p12",
+    "cleaner-local.keychain-db",
+    "keychain-password",
+)
+SPARKLE_KEY_FILES = ("sparkle_ed25519.seed", "sparkle_ed25519.pub")
+
+
+def _pem_public_der(pem_bytes: bytes, *, is_cert: bool) -> bytes:
+    command = (
+        ["openssl", "x509", "-pubkey", "-noout"]
+        if is_cert
+        else ["openssl", "pkey", "-pubout"]
+    )
+    first = subprocess.run(command, input=pem_bytes, capture_output=True, timeout=30)
+    if first.returncode != 0:
+        raise SyncError("failed to read public key from certificate or private key")
+    second = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-outform", "DER"],
+        input=first.stdout,
+        capture_output=True,
+        timeout=30,
+    )
+    if second.returncode != 0:
+        raise SyncError("failed to normalize public key DER")
+    return second.stdout
+
+
+def sparkle_public_from_seed(seed_file: Path) -> bytes:
+    try:
+        seed = base64.b64decode(seed_file.read_text(encoding="utf-8").strip(), validate=True)
+    except Exception as exc:
+        raise SyncError(f"invalid Sparkle seed file {seed_file}: {exc}") from exc
+    if len(seed) != 32:
+        raise SyncError(f"Sparkle seed must be 32 bytes, got {len(seed)}")
+    key = Ed25519PrivateKey.from_private_bytes(seed)
+    return key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+
+
+def verify_identity_materials() -> dict:
+    signing_files = [SIGNING / name for name in IDENTITY_STATE_FILES]
+    sparkle_files = [KEYS / name for name in SPARKLE_KEY_FILES]
+    missing = [str(path) for path in (*signing_files, *sparkle_files) if not path.exists()]
+    if missing:
+        raise SyncError(
+            "identity state is incomplete; refusing to regenerate keys. Missing: "
+            + ", ".join(missing)
+        )
+    for private_path in (SIGNING / "key.pem", SIGNING / "cert.p12", SIGNING / "keychain-password", KEYS / "sparkle_ed25519.seed"):
+        current_mode = private_path.stat().st_mode & 0o777
+        if current_mode & 0o077:
+            private_path.chmod(0o600)
+
+    password = (SIGNING / "keychain-password").read_text(encoding="utf-8").strip()
+    if not password:
+        raise SyncError("keychain-password file is empty")
     keychain = SIGNING / "cleaner-local.keychain-db"
-    password = SIGNING / "keychain-password"
-    if not (cert.exists() and keychain.exists() and password.exists()):
-        raise SyncError("local signing identity is missing; run `setup` first")
+    run(["security", "unlock-keychain", "-p", password, str(keychain)], secrets=(password,))
+    find_identity = run(["security", "find-identity", str(keychain)], check=False)
+    identity_listing = (find_identity.stdout or "") + (find_identity.stderr or "")
+
+    cert_pem = (SIGNING / "cert.pem").read_bytes()
+    key_pem = (SIGNING / "key.pem").read_bytes()
+    if _pem_public_der(cert_pem, is_cert=True) != _pem_public_der(key_pem, is_cert=False):
+        raise SyncError("certificate and key.pem public keys do not match")
+
     fingerprint = run(
-        ["openssl", "x509", "-in", str(cert), "-noout", "-fingerprint", "-sha1"]
+        ["openssl", "x509", "-in", str(SIGNING / "cert.pem"), "-noout", "-fingerprint", "-sha1"]
     ).stdout.strip()
+    if "=" not in fingerprint:
+        raise SyncError(f"unexpected openssl fingerprint output: {fingerprint}")
     digest = fingerprint.split("=", 1)[1].replace(":", "").upper()
+    if digest not in identity_listing.upper():
+        raise SyncError(
+            f"signing certificate {digest} not found in keychain {keychain}"
+        )
+
+    p12_check = subprocess.run(
+        ["openssl", "pkcs12", "-legacy", "-in", str(SIGNING / "cert.p12"), "-nodes", "-passin", f"pass:{password}"],
+        capture_output=True,
+        timeout=30,
+    )
+    if p12_check.returncode != 0:
+        raise SyncError("cert.p12 is unreadable with keychain-password")
+    p12_der = subprocess.run(
+        ["openssl", "pkey", "-outform", "DER"],
+        input=p12_check.stdout,
+        capture_output=True,
+        timeout=30,
+    )
+    key_der = subprocess.run(
+        ["openssl", "pkey", "-outform", "DER"],
+        input=key_pem,
+        capture_output=True,
+        timeout=30,
+    )
+    if (
+        p12_der.returncode != 0
+        or key_der.returncode != 0
+        or p12_der.stdout != key_der.stdout
+    ):
+        raise SyncError("cert.p12 does not contain the expected private key")
+
+    expected_public = sparkle_public_from_seed(KEYS / "sparkle_ed25519.seed")
+    try:
+        actual_public = base64.b64decode(
+            (KEYS / "sparkle_ed25519.pub").read_text(encoding="utf-8").strip(),
+            validate=True,
+        )
+    except Exception as exc:
+        raise SyncError(f"invalid Sparkle public key file: {exc}") from exc
+    if actual_public != expected_public:
+        raise SyncError(
+            "Sparkle seed and public key do not match; refusing to overwrite either"
+        )
+
     return {
-        "cert": cert,
+        "cert": SIGNING / "cert.pem",
         "key": SIGNING / "key.pem",
         "keychain": keychain,
-        "password_file": password,
-        "password": password.read_text().strip(),
+        "password_file": SIGNING / "keychain-password",
+        "password": password,
         "root_sha1": digest,
     }
 
 
+def current_identity() -> dict:
+    try:
+        return verify_identity_materials()
+    except SyncError as exc:
+        if "incomplete" in str(exc) or "not found in keychain" in str(exc):
+            raise SyncError(f"{exc} (run `setup` only on a brand-new state directory)") from exc
+        raise
+
+
 def setup_identity() -> dict:
     ensure_dirs()
+    tracked = [
+        SIGNING / name for name in IDENTITY_STATE_FILES
+    ] + [KEYS / name for name in SPARKLE_KEY_FILES]
+    existing = [path for path in tracked if path.exists()]
+    if existing and len(existing) != len(tracked):
+        missing = [str(path) for path in tracked if not path.exists()]
+        raise SyncError(
+            "partial signing/Sparkle state detected; refusing to generate or overwrite keys. "
+            "Restore the missing files from your backup first: "
+            + ", ".join(missing)
+        )
+    if existing:
+        identity = verify_identity_materials()
+        with active_signing_keychain(identity):
+            _self_test_codesign(identity)
+        return identity
+
     cert = SIGNING / "cert.pem"
     key = SIGNING / "key.pem"
     keychain = SIGNING / "cleaner-local.keychain-db"
@@ -359,7 +834,8 @@ def setup_identity() -> dict:
                 "/usr/bin/codesign",
                 "-T",
                 "/usr/bin/security",
-            ]
+            ],
+            secrets=(password,),
         )
         run(
             [
@@ -371,51 +847,35 @@ def setup_identity() -> dict:
                 "-k",
                 password,
                 str(keychain),
-            ]
+            ],
+            secrets=(password,),
         )
     else:
-        run(["security", "unlock-keychain", "-p", password, str(keychain)])
+        run(["security", "unlock-keychain", "-p", password, str(keychain)], secrets=(password,))
 
     seed_file = KEYS / "sparkle_ed25519.seed"
     public_file = KEYS / "sparkle_ed25519.pub"
     if not seed_file.exists():
         seed = os.urandom(32)
-        seed_file.write_text(base64.b64encode(seed).decode() + "\n")
-        seed_file.chmod(0o600)
+        atomic_write_text(
+            seed_file, base64.b64encode(seed).decode() + "\n", mode=0o600
+        )
         private_key = Ed25519PrivateKey.from_private_bytes(seed)
         public = private_key.public_key().public_bytes(
             serialization.Encoding.Raw, serialization.PublicFormat.Raw
         )
-        public_file.write_text(base64.b64encode(public).decode() + "\n")
-    elif not public_file.exists():
-        seed = base64.b64decode(seed_file.read_text().strip())
-        private_key = Ed25519PrivateKey.from_private_bytes(seed)
-        public = private_key.public_key().public_bytes(
-            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        atomic_write_text(
+            public_file, base64.b64encode(public).decode() + "\n", mode=0o644
         )
-        public_file.write_text(base64.b64encode(public).decode() + "\n")
 
-    return current_identity()
-
-
-def user_keychains() -> list[str]:
-    output = run(["security", "list-keychains", "-d", "user"]).stdout
-    values = []
-    for line in output.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        parsed = shlex.split(line)
-        values.append(parsed[0] if parsed else line.strip('"'))
-    return values
+    return verify_identity_materials()
 
 
 @contextmanager
 def active_signing_keychain(identity: dict):
     keychain = identity["keychain"]
     password = identity["password"]
-    original_keychains = user_keychains()
-    run(["security", "unlock-keychain", "-p", password, str(keychain)])
+    run(["security", "unlock-keychain", "-p", password, str(keychain)], secrets=(password,))
     run(
         [
             "security",
@@ -426,34 +886,40 @@ def active_signing_keychain(identity: dict):
             "-k",
             password,
             str(keychain),
-        ]
+        ],
+        secrets=(password,),
     )
-    run(["security", "list-keychains", "-d", "user", "-s", str(keychain), *original_keychains])
-    try:
-        yield keychain
-    finally:
-        run(["security", "list-keychains", "-d", "user", "-s", *original_keychains])
+    yield keychain
+
+
+def _self_test_codesign(identity: dict) -> None:
+    with tempfile.TemporaryDirectory(prefix="cleaner-codesign-test-") as temp_dir:
+        target = Path(temp_dir) / "codesign-self-test"
+        target.write_bytes(Path("/usr/bin/true").read_bytes())
+        target.chmod(0o755)
+        sign_single_path(target, identity)
+
+
+def _codesign_command(path: Path, identity: dict) -> list[str]:
+    return [
+        "codesign",
+        "--force",
+        "--sign",
+        identity["root_sha1"],
+        "--keychain",
+        str(identity["keychain"]),
+        "--timestamp=none",
+        str(path),
+    ]
 
 
 def sign_single_path(path: Path, identity: dict) -> None:
-    keychain = identity["keychain"]
     with active_signing_keychain(identity):
-        run(
-            [
-                "codesign",
-                "--force",
-                "--sign",
-                CERT_CN,
-                "--keychain",
-                str(keychain),
-                "--timestamp=none",
-                str(path),
-            ]
-        )
+        run(_codesign_command(path, identity), secrets=(identity["password"],))
+    run(["codesign", "--verify", "--strict", str(path)])
 
 
 def sign_bundle(app: Path, identity: dict) -> None:
-    keychain = identity["keychain"]
     with active_signing_keychain(identity):
         framework = app / "Contents/Frameworks/Sparkle.framework"
         versioned = framework / "Versions/B"
@@ -469,30 +935,8 @@ def sign_bundle(app: Path, identity: dict) -> None:
             targets.append(helper)
         for target in targets:
             if target.exists():
-                run(
-                    [
-                        "codesign",
-                        "--force",
-                        "--sign",
-                        CERT_CN,
-                        "--keychain",
-                        str(keychain),
-                        "--timestamp=none",
-                        str(target),
-                    ]
-                )
-        run(
-            [
-                "codesign",
-                "--force",
-                "--sign",
-                CERT_CN,
-                "--keychain",
-                str(keychain),
-                "--timestamp=none",
-                str(app),
-            ]
-        )
+                run(_codesign_command(target, identity), secrets=(identity["password"],))
+        run(_codesign_command(app, identity), secrets=(identity["password"],))
     run(["codesign", "--verify", "--deep", "--strict", str(app)])
 
 
@@ -621,35 +1065,107 @@ def neutralize_localized_text(key: str, value: str) -> str:
 
 def brand_strings_file(path: Path) -> None:
     raw = path.read_bytes()
-    was_utf16 = raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff")
-    text = raw.decode("utf-16") if was_utf16 else raw.decode("utf-8")
+    if not raw.strip():
+        return
+    was_utf16_bom = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
     try:
-        xml_text = text.replace('encoding="UTF-8"', 'encoding="UTF-16"')
-        value = plistlib.loads(xml_text.encode("utf-16"))
+        value = plistlib.loads(raw)
+    except Exception:
+        value = None
+    if not isinstance(value, dict) and was_utf16_bom:
+        text_xml = raw.decode("utf-16")
+        if "<plist" in text_xml:
+            normalized_xml = re.sub(
+                r'(<\?xml[^>]*encoding=")[^"]*(")',
+                r"\g<1>UTF-8\2",
+                text_xml,
+                count=1,
+            )
+            try:
+                candidate = plistlib.loads(normalized_xml.encode("utf-8"))
+                if isinstance(candidate, dict):
+                    value = candidate
+            except Exception:
+                pass
+    if isinstance(value, dict):
+        if not value:
+            raise SyncError(f"refusing to rewrite empty strings plist: {path}")
+        if not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
+            raise SyncError(f"non-string entry in strings plist: {path}")
         changed = {
             key: neutralize_localized_text(key, item)
             for key, item in value.items()
         }
         output = plistlib.dumps(changed, fmt=plistlib.FMT_XML, sort_keys=False)
-        if was_utf16:
+        if was_utf16_bom:
             output = output.decode("utf-8").replace(
                 'encoding="UTF-8"', 'encoding="UTF-16"'
             ).encode("utf-16")
-        path.write_bytes(output)
+        atomic_write_bytes(path, output)
         return
-    except Exception:
-        pass
+
+    text: str | None = None
+    used_encoding = "utf-8"
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings = ("utf-16",)
+    else:
+        encodings = ("utf-8-sig", "utf-16")
+    for encoding in encodings:
+        try:
+            text = raw.decode(encoding)
+            used_encoding = "utf-16" if encoding == "utf-16" else "utf-8"
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise SyncError(f"unable to decode strings file: {path}")
     pattern = re.compile(r'"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)"\s*;')
     pairs = []
-    for key, value in pattern.findall(text):
-        key = json.loads(f'"{key}"')
-        value = json.loads(f'"{value}"')
+    for raw_key, raw_value in pattern.findall(text):
+        try:
+            key = json.loads(f'"{raw_key}"')
+            value = json.loads(f'"{raw_value}"')
+        except json.JSONDecodeError as exc:
+            raise SyncError(f"invalid string escape in {path}: {exc}") from exc
         pairs.append((key, neutralize_localized_text(key, value)))
+    if not pairs:
+        raise SyncError(f"no key/value entries matched in non-empty strings file: {path}")
     lines = [
         f"{json.dumps(key, ensure_ascii=False)} = {json.dumps(value, ensure_ascii=False)};"
         for key, value in pairs
     ]
-    path.write_bytes(("\n".join(lines) + "\n").encode("utf-16"))
+    output_text = "\n".join(lines) + "\n"
+    encoded_output = (
+        output_text.encode("utf-16")
+        if used_encoding == "utf-16"
+        else output_text.encode("utf-8")
+    )
+    atomic_write_bytes(path, encoded_output)
+
+
+def transform_resource_value(value, key: str | None = None):
+    if isinstance(value, dict):
+        return {
+            transform_resource_value(k, k): transform_resource_value(item, k)
+            for k, item in value.items()
+        }
+    if isinstance(value, list):
+        return [transform_resource_value(item, key) for item in value]
+    if isinstance(value, str):
+        value = value.replace("com.tw93.MoleApp.systemhelper", HELPER_ID)
+        value = value.replace("com.tw93.moleapp.systemhelper", HELPER_ID_LOWER)
+        value = value.replace("com.tw93.MoleApp", BUNDLE_ID)
+        value = value.replace("com.tw93.moleapp", BUNDLE_ID_LOWER)
+        value = value.replace("com.tw93.Mole", SHORT_BUNDLE_ID)
+        value = value.replace("com.tw93.mole", SHORT_BUNDLE_ID)
+        if key in ("names", "strings") and value == "Mole":
+            return APP_NAME
+        if value == "lit:Mole":
+            return f"lit:{APP_NAME}"
+        if value == "Mole":
+            return APP_NAME
+        return value
+    return value
 
 
 def brand_resources(resources: Path) -> None:
@@ -663,35 +1179,57 @@ def brand_resources(resources: Path) -> None:
         for path in releases.glob("*.html"):
             text = path.read_text(encoding="utf-8")
             text = text.replace("Mole", "Cleaner")
-            path.write_text(text, encoding="utf-8")
+            atomic_write_text(path, text)
 
-    appfiles = resources / "appfiles.json"
-    if appfiles.exists():
-        data = json.loads(appfiles.read_text(encoding="utf-8"))
+    for name in ("appfiles.json", "FolderNotes.json"):
+        json_path = resources / name
+        if not json_path.exists():
+            continue
+        raw_text = json_path.read_text(encoding="utf-8")
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise SyncError(f"invalid JSON resource {json_path}: {exc}") from exc
+        transformed = transform_resource_value(data)
+        if " " not in raw_text[:120] and '": ' not in raw_text[:200]:
+            serialized = json.dumps(transformed, ensure_ascii=False, separators=(",", ":"))
+        else:
+            serialized = json.dumps(transformed, ensure_ascii=False, indent=2)
+        atomic_write_text(json_path, serialized + ("\n" if raw_text.endswith("\n") else ""))
 
-        def transform(value):
-            if isinstance(value, dict):
-                return {key: transform(item) for key, item in value.items()}
-            if isinstance(value, list):
-                return [transform(item) for item in value]
-            if isinstance(value, str):
-                value = value.replace("com.tw93.MoleApp", BUNDLE_ID)
-                value = value.replace("com.tw93.moleapp", BUNDLE_ID_LOWER)
-                if value == "Mole":
-                    value = APP_NAME
-                return value
-            return value
 
-        appfiles.write_text(
-            json.dumps(transform(data), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+def rewrite_plist_strings(value, transform):
+    if isinstance(value, dict):
+        return {
+            rewrite_plist_strings(k, transform): rewrite_plist_strings(v, transform)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [rewrite_plist_strings(item, transform) for item in value]
+    if isinstance(value, str):
+        return transform(value)
+    return value
+
+
+def _replace_bundle_ids(text: str) -> str:
+    for old, new in (
+        ("com.tw93.MoleApp.systemhelper", HELPER_ID),
+        ("com.tw93.moleapp.systemhelper", HELPER_ID_LOWER),
+        ("com.tw93.MoleApp", BUNDLE_ID),
+        ("com.tw93.moleapp", BUNDLE_ID_LOWER),
+        ("com.tw93.Mole", SHORT_BUNDLE_ID),
+        ("com.tw93.mole", SHORT_BUNDLE_ID),
+    ):
+        text = text.replace(old, new)
+    return text
 
 
 def patch_helper(app: Path, identity: dict) -> None:
     launch_services = app / "Contents/Library/LaunchServices"
-    old_helper = launch_services / "com.tw93.MoleApp.systemhelper"
+    old_helper = launch_services / f"{UPSTREAM_BUNDLE_ID}.systemhelper"
     new_helper = launch_services / HELPER_ID
+    if new_helper.exists() and old_helper.exists():
+        raise SyncError("both upstream and Cleaner helper binaries exist")
     if old_helper.exists():
         old_helper.rename(new_helper)
     if not new_helper.exists():
@@ -707,11 +1245,12 @@ def patch_helper(app: Path, identity: dict) -> None:
             start = section_file_offset(header, section)
             raw = bytes(data[start : start + section.size])
             value = plistlib.loads(raw)
+            value = rewrite_plist_strings(value, _replace_bundle_ids)
             if name == "__info_plist":
                 value["CFBundleIdentifier"] = HELPER_ID
                 value["CFBundleName"] = HELPER_ID
                 value["SMAuthorizedClients"] = [
-                    f'identifier "{BUNDLE_ID}" and certificate root = H"{identity["root_sha1"]}"'
+                    f'identifier "{BUNDLE_ID}" and certificate root = H"{identity["root_sha1"].lower()}"'
                 ]
             else:
                 value["Label"] = HELPER_ID
@@ -732,21 +1271,13 @@ def patch_helper(app: Path, identity: dict) -> None:
 
     replace_same_length(
         new_helper,
-        [
-            (b"com.tw93.MoleApp.systemhelper", b"com.lwh.CleanerX.systemhelper"),
-            (b"com.tw93.moleapp.systemhelper", b"com.lwh.cleanerx.systemhelper"),
-            (b"com_tw93_MoleApp_systemhelper", b"com_lwh_CleanerX_systemhelper"),
-            (b"com.tw93.MoleApp", b"com.lwh.CleanerX"),
-            (b"com.tw93.moleapp", b"com.lwh.cleanerx"),
-            (b"com.tw93.Mole", b"com.lwh.clean"),
-            (b"com.tw93.mole", b"com.lwh.clean"),
-            (b"5EH69Y5X38", b"CLEANERDEV"),
-        ],
+        HELPER_ID_REPLACEMENTS,
         required=False,
+        forbid_residual=(b"com.tw93.MoleApp", b"com.tw93.moleapp", b"5EH69Y5X38"),
     )
 
 
-def patch_main_binary(app: Path) -> None:
+def patch_main_binary(app: Path, *, release: bool = False) -> None:
     executable = app / "Contents/MacOS/Cleaner"
     if not executable.exists():
         source = app / "Contents/MacOS/Mole"
@@ -754,101 +1285,52 @@ def patch_main_binary(app: Path) -> None:
             raise SyncError("main executable is missing")
         source.rename(executable)
 
-    patterns = [
-        {
-            "name": "license_gate_licensed",
-            "find": "0840805268e20079",
-            "replace": "2800805268e20079",
-        },
-        {
-            "name": "license_gate_licensed_refresh",
-            "find": "e9179f1a09c10139",
-            "replace": "2900805209c10139",
-        },
-        {
-            "name": "license_gate_official",
-            "find": "48008052e8c60139",
-            "replace": "28008052e8c60139",
-        },
-        {
-            "name": "license_gate_official_verdict",
-            "find": "7f07007181030054",
-            "replace": "3b00805281030054",
-        },
-        {
-            "name": "license_status_setter",
-            "find": "f85fbca9f65701a9f44f02a9fd7b03a9fdc30091ff4301d1f30300aa000080d2e42e009475000090b532149108805ff8082140f9e90308aa107500d0106646f9",
-            "replace": "c0035fd6f65701a9f44f02a9fd7b03a9fdc30091ff4301d1f30300aa000080d2e42e009475000090b532149108805ff8082140f9e90308aa107500d0106646f9",
-        },
-        {
-            "name": "x86_license_gate_licensed",
-            "arch": "x86_64",
-            "find": "0f944070488d3d18000000",
-            "replace": "c6407001488d3d18000000",
-        },
-        {
-            "name": "x86_license_gate_official",
-            "arch": "x86_64",
-            "find": "75644d8d665841c6457101",
-            "replace": "90904d8d665841c6457101",
-        },
-        {
-            "name": "x86_license_status_setter",
-            "arch": "x86_64",
-            "find": "554889e54157415641554154534883ec584889fb31ffe885d10000",
-            "replace": "c34889e54157415641554154534883ec584889fb31ffe885d10000",
-        },
-        {
-            "name": "settings_license_action_noop",
-            "find": "a0ffffd000b02c9101feffd021803a91c718cb17",
-            "replace": "a0ffffd000b02c9101feffd021803a91c0035fd6",
-        },
-        {
-            "name": "onboarding_completed_default",
-            "find": "020141b200008052610280d20100faf2030080d278812494",
-            "replace": "020141b220008052610280d20100faf2030080d278812494",
-        },
-        {
-            "name": "onboarding_completed_default_view",
-            "find": "020141b200008052610280d20100faf2030080d2e96c2494",
-            "replace": "020141b220008052610280d20100faf2030080d2e96c2494",
-        },
-        {
-            "name": "onboarding_completed_default_view_2",
-            "find": "020141b200008052610280d20100faf2030080d292772294",
-            "replace": "020141b220008052610280d20100faf2030080d292772294",
-        },
-        {
-            "name": "onboarding_completed_default_settings",
-            "find": "020141b200008052030080d27d781894",
-            "replace": "020141b220008052030080d27d781894",
-        },
-        {
-            "name": "runner_renderer_not_template",
-            "find": "e0031aaa220080527a0f2694",
-            "replace": "e0031aaa020080527a0f2694",
-        },
-    ]
-    patch_macho_patterns(executable, patterns)
+    patch_macho_patterns(executable, MAIN_PATTERNS)
 
+    endpoint_min = {old: 1 for old, _ in MAIN_ENDPOINT_REPLACEMENTS}
+    replace_same_length(
+        executable,
+        MAIN_ID_REPLACEMENTS,
+        required=False,
+        forbid_residual=(b"com.tw93.MoleApp", b"com.tw93.moleapp"),
+    )
+    replace_same_length(
+        executable,
+        MAIN_ENDPOINT_REPLACEMENTS,
+        min_counts=endpoint_min,
+        forbid_residual=tuple(old for old, _ in MAIN_ENDPOINT_REPLACEMENTS),
+    )
     replace_same_length(
         executable,
         [
-            (b"com.tw93.MoleApp.systemhelper", b"com.lwh.CleanerX.systemhelper"),
-            (b"com.tw93.moleapp.systemhelper", b"com.lwh.cleanerx.systemhelper"),
-            (b"com.tw93.MoleApp", b"com.lwh.CleanerX"),
-            (b"com.tw93.moleapp", b"com.lwh.cleanerx"),
-            (b"com.tw93.Mole", b"com.lwh.clean"),
-            (b"com.tw93.mole", b"com.lwh.clean"),
-            (b"https://mole.fit/appcast-preview.xml", b"http://127.0.0.1:47832/preview12.xml"),
-            (b"https://mole.fit/api/checkout", b"http://127.0.0.1:47832/closed"),
-            (b"https://mole.fit/purchase", b"http://127.0.0.1:47832/no"),
             (
-                b"https://checkout.dodopayments.com/buy/pdt_0NeAQjL4YEqzkukadjRUT",
-                b"http://127.0.0.1:47832/" + b"x" * 40,
-            ),
+                UPSTREAM_PREVIEW_URL + b"\x00",
+                (
+                    RELEASE_PREVIEW_PLACEHOLDER.ljust(len(UPSTREAM_PREVIEW_URL), b"\x00")
+                    if release
+                    else LOCAL_PREVIEW_FEED_URL.encode("ascii")
+                )
+                + b"\x00",
+            )
         ],
-        required=False,
+        min_counts={UPSTREAM_PREVIEW_URL + b"\x00": 1},
+        forbid_residual=(UPSTREAM_PREVIEW_URL,),
+    )
+
+
+def expected_privileged_requirement(root_sha1: str) -> str:
+    return f'identifier "{HELPER_ID}" and certificate root = H"{root_sha1.lower()}"'
+
+
+def expected_client_requirement(root_sha1: str) -> str:
+    return f'identifier "{BUNDLE_ID}" and certificate root = H"{root_sha1.lower()}"'
+
+
+def normalize_cert_hash_requirement(text: str) -> str:
+    return re.sub(
+        r'(certificate root = H")([0-9A-Fa-f]{40})(")',
+        lambda m: m.group(1) + m.group(2).lower() + m.group(3),
+        text,
     )
 
 
@@ -878,12 +1360,13 @@ def patch_main_plist(
     ]
     info["NSHumanReadableCopyright"] = "Copyright © 2026 Cleaner Local."
     info["SMPrivilegedExecutables"] = {
-        HELPER_ID: f'identifier "{HELPER_ID}" and certificate root = H"{identity["root_sha1"]}"'
+        HELPER_ID: expected_privileged_requirement(identity["root_sha1"])
     }
     info["SUFeedURL"] = feed_url
     info["SUPublicEDKey"] = (KEYS / "sparkle_ed25519.pub").read_text().strip()
     info["SUEnableAutomaticChecks"] = True
     info["SUAllowsAutomaticUpdates"] = False
+    info["MoleUpdateChannel"] = "stable"
     info["CleanerUpstreamVersion"] = upstream["version"]
     info["CleanerUpstreamBuild"] = str(upstream["build"])
     info["CleanerPatchRevision"] = str(PATCH_REVISION)
@@ -901,19 +1384,56 @@ def patch_main_plist(
     write_plist(info_path, info)
 
 
-def upstream_metadata(app: Path) -> dict:
+def upstream_metadata(app: Path, *, verify_signature: bool = True) -> dict:
     info = read_plist(app / "Contents/Info.plist")
-    if info.get("CFBundleIdentifier") != "com.tw93.MoleApp":
+    if info.get("CFBundleIdentifier") != UPSTREAM_BUNDLE_ID:
         raise SyncError("source app is not the official Mole GUI")
+    if verify_signature:
+        run(["codesign", "--verify", "--deep", "--strict", str(app)])
     signature = run(["codesign", "-dv", "--verbose=4", str(app)], check=False)
+    if signature.returncode != 0:
+        raise SyncError(f"unable to read codesign metadata for {app}")
     signature_text = (signature.stderr or "") + (signature.stdout or "")
-    if "TeamIdentifier=5EH69Y5X38" not in signature_text:
+    fields = {}
+    for line in signature_text.splitlines():
+        if "=" in line and line.split("=", 1)[0] in (
+            "Identifier",
+            "TeamIdentifier",
+            "Authority",
+        ):
+            key, value = line.split("=", 1)
+            fields.setdefault(key, []).append(value.strip())
+    if fields.get("Identifier", [None])[0] != UPSTREAM_BUNDLE_ID:
+        raise SyncError("source app codesign Identifier is not com.tw93.MoleApp")
+    if fields.get("TeamIdentifier", [None])[0] != UPSTREAM_TEAM_ID:
         raise SyncError("source app signature does not match the installed Mole team")
+    if not any(
+        authority.startswith("Developer ID Application:")
+        for authority in fields.get("Authority", [])
+    ):
+        raise SyncError("source app signature is not an Apple Developer ID Application signature")
     return {
-        "version": info["CFBundleShortVersionString"],
+        "version": str(info["CFBundleShortVersionString"]),
         "build": int(info["CFBundleVersion"]),
         "revision": info.get("MoleSourceRevision", ""),
     }
+
+
+def input_fingerprint() -> dict:
+    files = [
+        ROOT / "tools/cleaner_sync.py",
+        ASSETS / "AppIcon-1024.png",
+        ASSETS / "MoonRunner.png",
+    ]
+    hashes = {str(path.relative_to(ROOT)): sha256_file(path) for path in files}
+    payload = {
+        "patch_revision": PATCH_REVISION,
+        "hashes": hashes,
+    }
+    digest = sha256_bytes(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    return {"digest": digest, "files": hashes, "patch_revision": PATCH_REVISION}
 
 
 def stage_app(
@@ -931,15 +1451,29 @@ def stage_app(
     if temp_app.exists():
         shutil.rmtree(temp_app)
     run(["ditto", str(SOURCE_APP), str(temp_app)])
+    snapshot_upstream = upstream_metadata(temp_app)
+    if (
+        snapshot_upstream["version"] != upstream["version"]
+        or snapshot_upstream["build"] != upstream["build"]
+    ):
+        raise SyncError(
+            f"source app changed during staging: {upstream} -> {snapshot_upstream}"
+        )
+    main_binary = temp_app / "Contents/MacOS/Mole"
+    if not main_binary.exists():
+        raise SyncError("main executable is missing in staged app")
+    verify_patch_anchors(main_binary, ("arm64", "x86_64"))
     if arch == "arm64":
         thin_app_to_arm64(temp_app)
+        verify_app_architectures(temp_app, ["arm64"])
+        verify_patch_anchors(main_binary, ("arm64",))
     elif arch is not None:
         raise SyncError(f"unsupported release architecture: {arch}")
-    patch_main_binary(temp_app)
+    patch_main_binary(temp_app, release=release)
     patch_main_plist(
         temp_app,
         identity,
-        upstream,
+        snapshot_upstream,
         feed_url=feed_url,
         release=release,
     )
@@ -952,40 +1486,64 @@ def stage_app(
 
 def atomic_replace_dir(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    backup = destination.parent / f".{destination.name}.old"
-    if backup.exists():
-        shutil.rmtree(backup)
-    if destination.exists():
+    backup = destination.parent / f".{destination.name}.old.{os.getpid()}.{time.time_ns()}"
+    had_destination = destination.exists()
+    if had_destination:
         destination.rename(backup)
-    source.rename(destination)
+    try:
+        source.rename(destination)
+    except BaseException:
+        if had_destination and backup.exists() and not destination.exists():
+            backup.rename(destination)
+        raise
     if backup.exists():
-        shutil.rmtree(backup)
+        shutil.rmtree(backup, ignore_errors=True)
 
 
 def install_copy(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    staging = destination.parent / f".{destination.name}.install"
+    staging = destination.parent / f".{destination.name}.install.{os.getpid()}"
     if staging.exists():
         shutil.rmtree(staging)
-    run(["ditto", str(source), str(staging)])
-    backup = destination.parent / f".{destination.name}.old"
-    if backup.exists():
-        shutil.rmtree(backup)
-    if destination.exists():
-        destination.rename(backup)
-    staging.rename(destination)
-    if backup.exists():
-        shutil.rmtree(backup)
+    try:
+        run(["ditto", str(source), str(staging)])
+        run(["codesign", "--verify", "--deep", "--strict", str(staging)])
+        atomic_replace_dir(staging, destination)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def prime_defaults() -> None:
-    run(["defaults", "write", BUNDLE_ID, "onboardingCompleted", "-bool", "YES"], check=False)
+    result = run(
+        ["defaults", "write", BUNDLE_ID, "onboardingCompleted", "-bool", "YES"],
+        check=False,
+    )
+    if result.returncode != 0:
+        log("warning: failed to prime onboardingCompleted default")
 
 
 def sign_zip(seed_file: Path, archive: Path) -> str:
-    seed = base64.b64decode(seed_file.read_text().strip())
+    seed = base64.b64decode(seed_file.read_text(encoding="utf-8").strip())
     key = Ed25519PrivateKey.from_private_bytes(seed)
     return base64.b64encode(key.sign(archive.read_bytes())).decode()
+
+
+def verify_archive_signature(
+    public_key_b64: str, signature_b64: str, archive: Path
+) -> None:
+    try:
+        public_key = Ed25519PublicKey.from_public_bytes(
+            base64.b64decode(public_key_b64, validate=True)
+        )
+        signature = base64.b64decode(signature_b64, validate=True)
+        public_key.verify(signature, archive.read_bytes())
+    except InvalidSignature as exc:
+        raise SyncError(
+            f"Sparkle Ed25519 signature mismatch for {archive.name}"
+        ) from exc
+    except Exception as exc:
+        raise SyncError(f"invalid Sparkle signature metadata: {exc}") from exc
 
 
 def make_appcast(
@@ -1000,94 +1558,512 @@ def make_appcast(
 ) -> str:
     published = format_datetime(datetime.now(timezone.utc), usegmt=True)
     archive_url = download_url or f"{FEED_BASE}/{archive_name}"
+    safe_version = xml_escape(version)
+    safe_url = xml_escape(archive_url, {'"': "&quot;"})
+    safe_feed_url = xml_escape(feed_url)
+    safe_signature = xml_escape(signature)
     return f"""<?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:dc="http://purl.org/dc/elements/1.1/">
   <channel>
     <title>Cleaner Updates</title>
-    <link>{feed_url}</link>
+    <link>{safe_feed_url}</link>
     <description>Cleaner updates</description>
     <language>zh_CN</language>
     <item>
-      <title>Cleaner {version}</title>
+      <title>Cleaner {safe_version}</title>
       <sparkle:version>{build}</sparkle:version>
-      <sparkle:shortVersionString>{version}</sparkle:shortVersionString>
-      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <sparkle:shortVersionString>{safe_version}</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>{MINIMUM_SYSTEM_VERSION}</sparkle:minimumSystemVersion>
       <pubDate>{published}</pubDate>
-      <enclosure url="{archive_url}" sparkle:edSignature="{signature}" length="{size}" type="application/octet-stream" />
+      <enclosure url="{safe_url}" sparkle:edSignature="{safe_signature}" length="{size}" type="application/octet-stream" />
     </item>
   </channel>
 </rss>
 """
 
 
-def build_once(*, install: bool = False) -> dict:
-    with build_lock():
-        return _build_once(install=install)
-
-
-def _build_once(*, install: bool = False) -> dict:
-    ensure_dirs()
-    identity = current_identity()
-    upstream = upstream_metadata(SOURCE_APP)
-    log(
-        f"building from Mole {upstream['version']} ({upstream['build']}), patch revision {PATCH_REVISION}"
-    )
-    temp_app = stage_app(identity, upstream)
-    build_version = upstream["build"] * 1000 + PATCH_REVISION
-    archive_name = f"Cleaner-{upstream['version']}-{build_version}.zip"
-    archive_path = FEED / archive_name
-    if archive_path.exists():
-        archive_path.unlink()
-    run(
-        [
-            "ditto",
-            "-c",
-            "-k",
-            "--sequesterRsrc",
-            "--keepParent",
-            str(temp_app),
-            str(archive_path),
-        ]
-    )
-    signature = sign_zip(KEYS / "sparkle_ed25519.seed", archive_path)
-    appcast = make_appcast(
-        upstream["version"],
-        build_version,
-        archive_name,
-        signature,
-        archive_path.stat().st_size,
-    )
-    for feed_name in ("appcast.xml", "preview12.xml"):
-        (FEED / feed_name).write_text(appcast, encoding="utf-8")
-    atomic_replace_dir(temp_app, BUILD_APP)
-    if install:
-        install_copy(BUILD_APP, INSTALLED_APP)
-        prime_defaults()
-    state = {
-        "version": upstream["version"],
-        "upstream_build": upstream["build"],
-        "build": build_version,
-        "patch_revision": PATCH_REVISION,
-        "archive": archive_name,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
-    (STATE / "state.json").write_text(json.dumps(state, indent=2) + "\n")
-    log(f"feed ready: {archive_name}")
-    return state
-
-
-def needs_rebuild() -> bool:
+def parse_and_verify_appcast(
+    xml_bytes: bytes,
+    *,
+    expected_version: str | None = None,
+    expected_build: int | str | None = None,
+    expected_url: str | None = None,
+    expected_length: int | None = None,
+    public_key_b64: str | None = None,
+    archive_path: Path | None = None,
+) -> dict:
     try:
-        upstream = upstream_metadata(SOURCE_APP)
-        state = json.loads((STATE / "state.json").read_text())
-        return (
-            state.get("version") != upstream["version"]
-            or state.get("upstream_build") != upstream["build"]
-            or state.get("patch_revision") != PATCH_REVISION
-            or not (FEED / "appcast.xml").exists()
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as exc:
+        raise SyncError(f"invalid appcast XML: {exc}") from exc
+    build_text = root.findtext(f".//{{{SPARKLE_NS}}}version")
+    short_version = root.findtext(f".//{{{SPARKLE_NS}}}shortVersionString")
+    enclosure = root.find(".//enclosure")
+    if build_text is None or not build_text.isdigit():
+        raise SyncError(f"appcast missing valid sparkle:version: {build_text!r}")
+    if short_version is None:
+        raise SyncError("appcast missing sparkle:shortVersionString")
+    if enclosure is None:
+        raise SyncError("appcast missing enclosure")
+    url = enclosure.attrib.get("url", "")
+    length_text = enclosure.attrib.get("length", "")
+    signature_b64 = enclosure.attrib.get(
+        f"{{{SPARKLE_NS}}}edSignature", ""
+    )
+    if not url or not length_text.isdigit() or not signature_b64:
+        raise SyncError("appcast enclosure missing url, length or edSignature")
+    if expected_version is not None and short_version != expected_version:
+        raise SyncError(
+            f"appcast short version {short_version} != expected {expected_version}"
         )
-    except Exception:
-        return True
+    if expected_build is not None and build_text != str(expected_build):
+        raise SyncError(
+            f"appcast build {build_text} != expected {expected_build}"
+        )
+    if expected_url is not None and url != expected_url:
+        raise SyncError(f"appcast URL {url} != expected {expected_url}")
+    if expected_length is not None and int(length_text) != expected_length:
+        raise SyncError(
+            f"appcast length {length_text} != expected {expected_length}"
+        )
+    if archive_path is not None:
+        if int(length_text) != archive_path.stat().st_size:
+            raise SyncError(
+                f"appcast length {length_text} != archive size {archive_path.stat().st_size}"
+            )
+        if public_key_b64 is None:
+            raise SyncError("public_key_b64 is required when verifying archive_path")
+        verify_archive_signature(public_key_b64, signature_b64, archive_path)
+    return {
+        "build": int(build_text),
+        "version": short_version,
+        "url": url,
+        "length": int(length_text),
+        "signature": signature_b64,
+    }
+
+
+def helper_plists_from_binary(helper_path: Path) -> dict[str, dict]:
+    data = helper_path.read_bytes()
+    macho = MachO(str(helper_path))
+    found: dict[str, dict] = {}
+    for header in macho.headers:
+        for section in macho_sections(header):
+            name = section_name(section)
+            if name in ("__info_plist", "__launchd_plist") and name not in found:
+                start = section_file_offset(header, section)
+                found[name] = plistlib.loads(data[start : start + section.size])
+    if set(found) != {"__info_plist", "__launchd_plist"}:
+        raise SyncError(f"helper is missing embedded plist sections: {sorted(found)}")
+    return found
+
+
+def verify_app_bundle(
+    app: Path,
+    *,
+    profile: str,
+    identity: dict,
+    upstream: dict | None = None,
+    expected_build: int | None = None,
+    strict_preview: bool = True,
+    strict_resources: bool = True,
+) -> dict:
+    if not app.is_dir():
+        raise SyncError(f"app bundle missing: {app}")
+    run(["codesign", "--verify", "--deep", "--strict", str(app)])
+    verify_app_architectures(app, ["arm64"])
+
+    info = read_plist(app / "Contents/Info.plist")
+    if info.get("CFBundleIdentifier") != BUNDLE_ID:
+        raise SyncError(f"wrong CFBundleIdentifier: {info.get('CFBundleIdentifier')}")
+    if info.get("CFBundleName") != APP_NAME or info.get("CFBundleExecutable") != APP_NAME:
+        raise SyncError("CFBundleName or CFBundleExecutable is not Cleaner")
+    upstream_version = str(info.get("CleanerUpstreamVersion", ""))
+    upstream_build_text = str(info.get("CleanerUpstreamBuild", ""))
+    patch_revision_text = str(info.get("CleanerPatchRevision", ""))
+    if not upstream_version or not upstream_build_text.isdigit() or not patch_revision_text.isdigit():
+        raise SyncError("missing Cleaner upstream/patch metadata in Info.plist")
+    computed_build = int(upstream_build_text) * 1000 + int(patch_revision_text)
+    if str(info.get("CFBundleVersion")) != str(computed_build):
+        raise SyncError(
+            f"CFBundleVersion {info.get('CFBundleVersion')} != {computed_build}"
+        )
+    if info.get("CFBundleShortVersionString") != upstream_version:
+        raise SyncError("CFBundleShortVersionString differs from CleanerUpstreamVersion")
+    if upstream is not None:
+        if upstream_version != upstream["version"] or int(upstream_build_text) != upstream["build"]:
+            raise SyncError(
+                f"app upstream version ({upstream_version}, {upstream_build_text}) != {upstream}"
+            )
+        if int(patch_revision_text) != PATCH_REVISION:
+            raise SyncError(
+                f"app patch revision {patch_revision_text} != {PATCH_REVISION}"
+            )
+    if expected_build is not None and computed_build != expected_build:
+        raise SyncError(f"computed build {computed_build} != expected {expected_build}")
+
+    expected_feed = PUBLIC_FEED_URL if profile == "release" else f"{FEED_BASE}/appcast.xml"
+    if info.get("SUFeedURL") != expected_feed:
+        raise SyncError(f"SUFeedURL {info.get('SUFeedURL')} != {expected_feed}")
+    if info.get("CleanerBuildProfile") != profile:
+        raise SyncError(
+            f"CleanerBuildProfile {info.get('CleanerBuildProfile')} != {profile}"
+        )
+    if info.get("MoleUpdateChannel") != "stable":
+        raise SyncError(f"unexpected update channel: {info.get('MoleUpdateChannel')}")
+    expected_pubkey = (KEYS / "sparkle_ed25519.pub").read_text(encoding="utf-8").strip()
+    if info.get("SUPublicEDKey") != expected_pubkey:
+        raise SyncError("Info.plist SUPublicEDKey does not match local Sparkle public key")
+    requirement = expected_privileged_requirement(identity["root_sha1"])
+    actual_privileged = info.get("SMPrivilegedExecutables") or {}
+    if (
+        set(actual_privileged) != {HELPER_ID}
+        or normalize_cert_hash_requirement(str(actual_privileged.get(HELPER_ID, "")))
+        != requirement
+    ):
+        raise SyncError("SMPrivilegedExecutables does not match Cleaner helper requirement")
+    url_types = info.get("CFBundleURLTypes") or []
+    schemes = [
+        scheme
+        for entry in url_types
+        if isinstance(entry, dict)
+        for scheme in entry.get("CFBundleURLSchemes", [])
+    ]
+    if "cleaner" not in schemes:
+        raise SyncError("cleaner URL scheme missing from Info.plist")
+
+    helper = app / "Contents/Library/LaunchServices" / HELPER_ID
+    if not helper.is_file():
+        raise SyncError(f"renamed helper missing: {helper}")
+    old_helper = app / "Contents/Library/LaunchServices" / f"{UPSTREAM_BUNDLE_ID}.systemhelper"
+    if old_helper.exists():
+        raise SyncError("upstream helper still present alongside renamed helper")
+    helper_requirement = run(["codesign", "-d", "-r-", str(helper)], check=False)
+    helper_req_text = (helper_requirement.stdout or "") + (helper_requirement.stderr or "")
+    if f'identifier "{HELPER_ID}" and certificate root = H"{identity["root_sha1"].lower()}"' not in helper_req_text:
+        raise SyncError(f"helper designated requirement mismatch: {helper_req_text.strip()}")
+    embedded = helper_plists_from_binary(helper)
+    info_plist = embedded["__info_plist"]
+    launchd_plist = embedded["__launchd_plist"]
+    if info_plist.get("CFBundleIdentifier") != HELPER_ID:
+        raise SyncError("helper __info_plist CFBundleIdentifier mismatch")
+    client_requirement = expected_client_requirement(identity["root_sha1"])
+    if [normalize_cert_hash_requirement(str(item)) for item in info_plist.get("SMAuthorizedClients", [])] != [client_requirement]:
+        raise SyncError("helper SMAuthorizedClients mismatch")
+    if launchd_plist.get("Label") != HELPER_ID:
+        raise SyncError("helper __launchd_plist Label mismatch")
+    if launchd_plist.get("AssociatedBundleIdentifiers") != [BUNDLE_ID]:
+        raise SyncError("helper AssociatedBundleIdentifiers mismatch")
+    if launchd_plist.get("MachServices") != {HELPER_ID: True}:
+        raise SyncError("helper MachServices mismatch")
+
+    main_binary_path = app / "Contents/MacOS/Cleaner"
+    if not main_binary_path.is_file():
+        raise SyncError("main executable Contents/MacOS/Cleaner missing")
+    main_binary = main_binary_path.read_bytes()
+    for forbidden in FORBIDDEN_BINARY_STRINGS:
+        if forbidden in main_binary:
+            raise SyncError(
+                f"forbidden string remains in main binary: {forbidden.decode()}"
+            )
+    helper_bytes = helper.read_bytes()
+    for forbidden in (b"com.tw93.MoleApp", b"com.tw93.moleapp", b"5EH69Y5X38"):
+        if forbidden in helper_bytes:
+            raise SyncError(f"forbidden string remains in helper: {forbidden.decode()}")
+
+    macho = MachO(str(main_binary_path))
+    for pattern in MAIN_PATTERNS:
+        arch = pattern.get("arch", "arm64")
+        if arch != "arm64":
+            continue
+        remaining_old = count_pattern_in_arch(
+            main_binary, macho, arch, bytes.fromhex(pattern["find"])
+        )
+        if remaining_old != 0:
+            raise SyncError(
+                f"patch anchor bytes still present for {pattern['name']} ({remaining_old})"
+            )
+
+    preview_cstr = (
+        RELEASE_PREVIEW_PLACEHOLDER.ljust(len(UPSTREAM_PREVIEW_URL), b"\x00")
+        if profile == "release"
+        else LOCAL_PREVIEW_FEED_URL.encode("ascii")
+    ) + b"\x00"
+    if preview_cstr not in main_binary:
+        if strict_preview:
+            raise SyncError(f"expected preview feed string missing for {profile} profile")
+        legacy_preview = LOCAL_PREVIEW_FEED_URL.encode("ascii") + b"\x00"
+        if legacy_preview not in main_binary:
+            raise SyncError("preview feed string missing from main binary")
+
+    resources = app / "Contents/Resources"
+    icon = resources / "Cleaner.icns"
+    if not icon.is_file():
+        raise SyncError("Cleaner.icns missing")
+    with Image.open(icon) as image:
+        if image.convert("RGBA").getchannel("A").getextrema()[0] != 255:
+            raise SyncError("Cleaner.icns has transparent padding")
+    compact = Image.open(resources / "runner-mole.png")
+    if compact.size != (178 * 6, 126):
+        raise SyncError(f"unexpected runner-mole.png size: {compact.size}")
+    compact.close()
+
+    for json_name in ("appfiles.json", "FolderNotes.json"):
+        json_file = resources / json_name
+        if json_file.exists():
+            raw = json_file.read_bytes()
+            json.loads(raw)
+            if strict_resources and (b"com.tw93.MoleApp" in raw or b"com.tw93.moleapp" in raw):
+                raise SyncError(f"{json_name} still references upstream Mole bundle ID")
+
+    for lproj in resources.glob("*.lproj"):
+        localizable = lproj / "Localizable.strings"
+        if not localizable.exists():
+            continue
+        raw_strings = localizable.read_bytes()
+        if len(raw_strings) < 20:
+            raise SyncError(f"Localizable.strings looks empty: {localizable}")
+
+    return {
+        "version": upstream_version,
+        "build": computed_build,
+        "upstream_build": int(upstream_build_text),
+        "patch_revision": int(patch_revision_text),
+        "profile": profile,
+        "arch": "arm64",
+    }
+
+
+def verify_zip_matches_app(zip_path: Path, reference_app: Path) -> dict:
+    run(["codesign", "--verify", "--strict", str(zip_path)], check=False)
+    with tempfile.TemporaryDirectory(prefix="cleaner-zip-verify-") as temp_dir:
+        extract_dir = Path(temp_dir)
+        run(["ditto", "-x", "-k", str(zip_path), str(extract_dir)])
+        extracted_apps = list(extract_dir.glob("*.app"))
+        if len(extracted_apps) != 1 or extracted_apps[0].name != APP_NAME + ".app":
+            raise SyncError(f"ZIP must contain a single Cleaner.app, found {extracted_apps}")
+        extracted = extracted_apps[0]
+        run(["codesign", "--verify", "--deep", "--strict", str(extracted)])
+        ref_exe = (reference_app / "Contents/MacOS/Cleaner").read_bytes()
+        ext_exe = (extracted / "Contents/MacOS/Cleaner").read_bytes()
+        if ref_exe != ext_exe:
+            raise SyncError("ZIP main executable differs from reference app")
+        ref_plist = (reference_app / "Contents/Info.plist").read_bytes()
+        ext_plist = (extracted / "Contents/Info.plist").read_bytes()
+        if ref_plist != ext_plist:
+            raise SyncError("ZIP Info.plist differs from reference app")
+        ref_helper = reference_app / "Contents/Library/LaunchServices" / HELPER_ID
+        ext_helper = extracted / "Contents/Library/LaunchServices" / HELPER_ID
+        if ref_helper.read_bytes() != ext_helper.read_bytes():
+            raise SyncError("ZIP helper binary differs from reference app")
+    return {"zip_sha256": sha256_file(zip_path), "zip_size": zip_path.stat().st_size}
+
+
+def verify_dmg_contents(
+    dmg_path: Path, reference_app: Path, identity: dict
+) -> dict:
+    run(["codesign", "--verify", "--strict", str(dmg_path)])
+    run(["hdiutil", "verify", str(dmg_path)], timeout=600)
+    with tempfile.TemporaryDirectory(prefix="cleaner-dmg-verify-") as temp_dir:
+        mount_point = Path(temp_dir) / "mnt"
+        mount_point.mkdir()
+        run(
+            [
+                "hdiutil",
+                "attach",
+                "-nobrowse",
+                "-readonly",
+                "-noverify",
+                "-mountpoint",
+                str(mount_point),
+                str(dmg_path),
+            ]
+        )
+        try:
+            apps = list(mount_point.glob("*.app"))
+            if [p.name for p in apps] != ["Cleaner.app"]:
+                raise SyncError(f"DMG must contain Cleaner.app, found {apps}")
+            apps_link = mount_point / "Applications"
+            if not apps_link.is_symlink() or str(apps_link.readlink()) != "/Applications":
+                raise SyncError("DMG Applications symlink missing or invalid")
+            instructions = mount_point / "使用说明.txt"
+            if not instructions.is_file() or not instructions.read_text(encoding="utf-8").strip():
+                raise SyncError("DMG 使用说明.txt missing or empty")
+            mounted_app = apps[0]
+            info = verify_app_bundle(
+                mounted_app, profile="release", identity=identity
+            )
+            if (mounted_app / "Contents/MacOS/Cleaner").read_bytes() != (
+                reference_app / "Contents/MacOS/Cleaner"
+            ).read_bytes():
+                raise SyncError("DMG app main binary differs from release app")
+            if (mounted_app / "Contents/Info.plist").read_bytes() != (
+                reference_app / "Contents/Info.plist"
+            ).read_bytes():
+                raise SyncError("DMG app Info.plist differs from release app")
+            if (mounted_app / "Contents/Library/LaunchServices" / HELPER_ID).read_bytes() != (
+                reference_app / "Contents/Library/LaunchServices" / HELPER_ID
+            ).read_bytes():
+                raise SyncError("DMG app helper binary differs from release app")
+        finally:
+            run(["hdiutil", "detach", str(mount_point)], check=False)
+    return {"dmg_sha256": sha256_file(dmg_path), "dmg_size": dmg_path.stat().st_size}
+
+
+def verify_release_directory(release_dir: Path, identity: dict | None = None) -> dict:
+    identity = identity or current_identity()
+    release_dir = Path(release_dir)
+    app = release_dir / "Cleaner.app"
+    app_meta = verify_app_bundle(app, profile="release", identity=identity)
+    artifacts = release_dir / "artifacts"
+    tag = f"v{app_meta['version']}-cleaner.{app_meta['patch_revision']}"
+    zip_name = f"Cleaner-{app_meta['version']}-{app_meta['build']}-arm64.zip"
+    dmg_name = f"Cleaner-{app_meta['version']}-{app_meta['build']}-arm64.dmg"
+    zip_path = artifacts / zip_name
+    dmg_path = artifacts / dmg_name
+    appcast_path = artifacts / "appcast.xml"
+    manifest_path = release_dir / "manifest.json"
+    for path in (zip_path, dmg_path, appcast_path, manifest_path):
+        if not path.is_file():
+            raise SyncError(f"release artifact missing: {path}")
+
+    zip_info = verify_zip_matches_app(zip_path, app)
+    dmg_info = verify_dmg_contents(dmg_path, app, identity)
+    expected_url = f"{GITHUB_REPO_URL}/releases/download/{tag}/{zip_name}"
+    parse_and_verify_appcast(
+        appcast_path.read_bytes(),
+        expected_version=app_meta["version"],
+        expected_build=app_meta["build"],
+        expected_url=expected_url,
+        expected_length=zip_path.stat().st_size,
+        public_key_b64=(KEYS / "sparkle_ed25519.pub").read_text().strip(),
+        archive_path=zip_path,
+    )
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("tag") != tag:
+        raise SyncError(f"manifest tag {manifest.get('tag')} != {tag}")
+    if manifest.get("build") != app_meta["build"]:
+        raise SyncError(f"manifest build {manifest.get('build')} != {app_meta['build']}")
+    if manifest.get("input_fingerprint") != input_fingerprint()["digest"]:
+        raise SyncError("release manifest input fingerprint differs from current script/assets")
+
+    expected_files = {
+        "Cleaner.app": None,
+        f"artifacts/{zip_name}": zip_info["zip_sha256"],
+        f"artifacts/{dmg_name}": dmg_info["dmg_sha256"],
+        "artifacts/appcast.xml": sha256_file(appcast_path),
+    }
+    manifest_artifacts = manifest.get("artifacts") or {}
+    for rel_path, expected_sha in expected_files.items():
+        if expected_sha is None:
+            continue
+        entry = manifest_artifacts.get(rel_path)
+        if not isinstance(entry, dict):
+            raise SyncError(f"manifest missing entry for {rel_path}")
+        actual_size = (release_dir / rel_path).stat().st_size
+        actual_sha = sha256_file(release_dir / rel_path)
+        if entry.get("size") != actual_size or entry.get("sha256") != actual_sha:
+            raise SyncError(f"manifest hash/size mismatch for {rel_path}")
+
+    result = {
+        **app_meta,
+        "tag": tag,
+        "dmg": str(dmg_path),
+        "zip": str(zip_path),
+        "appcast": str(appcast_path),
+        "zip_sha256": zip_info["zip_sha256"],
+        "dmg_sha256": dmg_info["dmg_sha256"],
+        "zip_size": zip_info["zip_size"],
+        "dmg_size": dmg_info["dmg_size"],
+    }
+    return result
+
+
+def verify_installed_app(app: Path = INSTALLED_APP) -> dict:
+    identity = current_identity()
+    meta = verify_app_bundle(
+        app,
+        profile=read_plist(app / "Contents/Info.plist").get("CleanerBuildProfile", "local"),
+        identity=identity,
+        strict_preview=False,
+        strict_resources=False,
+    )
+    profile = meta["profile"]
+    appcast_path = (
+        RELEASE / "artifacts/appcast.xml"
+        if profile == "release"
+        else FEED / "appcast.xml"
+    )
+    if appcast_path.is_file():
+        parse_and_verify_appcast(
+            appcast_path.read_bytes(),
+            public_key_b64=(KEYS / "sparkle_ed25519.pub").read_text().strip(),
+        )
+    agent = run(["launchctl", "print", f"gui/{os.getuid()}/com.lwh.CleanerX.Sync"], check=False)
+    if agent.returncode != 0:
+        raise SyncError("Cleaner sync LaunchAgent com.lwh.CleanerX.Sync is not loaded")
+    return meta
+
+
+def fetch_url_bytes(url: str) -> bytes:
+    result = run(
+        ["curl", "-fsSL", "--max-time", CURL_MAX_TIME, url],
+        check=False,
+        binary=True,
+    )
+    if result.returncode != 0:
+        stderr = (result.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise SyncError(
+            f"curl failed for {url} ({result.returncode}): {stderr}"
+        )
+    return result.stdout
+
+
+def verify_public_feed(
+    expected_build: int,
+    *,
+    expected_version: str | None = None,
+    expected_tag: str | None = None,
+    attempts: int = 18,
+    sleep_seconds: float = 5,
+) -> dict:
+    last_error = ""
+    expected_tag = expected_tag or (
+        f"v{expected_version}-cleaner.{PATCH_REVISION}" if expected_version else None
+    )
+    for attempt in range(attempts):
+        try:
+            xml_bytes = fetch_url_bytes(PUBLIC_FEED_URL)
+            expected_url = (
+                f"{GITHUB_REPO_URL}/releases/download/{expected_tag}/Cleaner-{expected_version}-{expected_build}-arm64.zip"
+                if expected_tag and expected_version
+                else None
+            )
+            meta = parse_and_verify_appcast(
+                xml_bytes,
+                expected_version=expected_version,
+                expected_build=expected_build,
+                expected_url=expected_url,
+            )
+            with tempfile.TemporaryDirectory(prefix="cleaner-public-verify-") as temp_dir:
+                archive = Path(temp_dir) / Path(meta["url"]).name
+                archive.write_bytes(fetch_url_bytes(meta["url"]))
+                if archive.stat().st_size != meta["length"]:
+                    raise SyncError(
+                        f"downloaded archive size {archive.stat().st_size} != {meta['length']}"
+                    )
+                public_key = (KEYS / "sparkle_ed25519.pub").read_text().strip()
+                verify_archive_signature(public_key, meta["signature"], archive)
+                local_zip = RELEASE / "artifacts" / Path(meta["url"]).name
+                if local_zip.is_file() and sha256_file(local_zip) != sha256_file(archive):
+                    raise SyncError("public archive SHA-256 differs from local release ZIP")
+            return meta
+        except SyncError as exc:
+            last_error = str(exc)
+        if attempt + 1 < attempts and sleep_seconds > 0:
+            time.sleep(sleep_seconds)
+    raise SyncError(f"public feed verification failed: {last_error}")
 
 
 USE_INSTRUCTIONS = """Cleaner 首次打开说明
@@ -1106,7 +2082,7 @@ USE_INSTRUCTIONS = """Cleaner 首次打开说明
 
 
 def write_use_instructions(path: Path) -> None:
-    path.write_text(USE_INSTRUCTIONS, encoding="utf-8")
+    atomic_write_text(path, USE_INSTRUCTIONS)
 
 
 def release_notes(version: str, build: int, upstream: dict) -> str:
@@ -1114,6 +2090,8 @@ def release_notes(version: str, build: int, upstream: dict) -> str:
         [
             f"Cleaner {version} (build {build})",
             f"基于 Mole {upstream['version']} ({upstream['build']}) 构建。",
+            "",
+            "本次更新加固了补丁锚点预检、严格 arm64 裁剪、签名与 Helper 约束校验，以及草稿核验后再正式发布的更新流程。",
             "",
             "首次安装请下载 DMG，把 Cleaner.app 拖到 Applications。",
             "本版本使用本机自签证书，没有 Apple Developer ID 公证；",
@@ -1123,27 +2101,6 @@ def release_notes(version: str, build: int, upstream: dict) -> str:
             "后续版本通过应用内 Sparkle 更新。",
         ]
     )
-
-
-def verify_public_feed(expected_build: int) -> None:
-    last_error = ""
-    for _ in range(18):
-        result = run(["curl", "-fsSL", PUBLIC_FEED_URL], check=False)
-        if result.returncode == 0:
-            try:
-                root = ET.fromstring(result.stdout)
-                version = root.findtext(
-                    ".//{http://www.andymatuschak.org/xml-namespaces/sparkle}version"
-                )
-                if version == str(expected_build):
-                    return
-                last_error = f"public feed has build {version}, expected {expected_build}"
-            except Exception as exc:
-                last_error = str(exc)
-        else:
-            last_error = (result.stderr or result.stdout or "").strip()
-        time.sleep(5)
-    raise SyncError(f"public feed verification failed: {last_error}")
 
 
 def create_release_dmg(app: Path, dmg_root: Path, dmg_path: Path) -> None:
@@ -1167,27 +2124,59 @@ def create_release_dmg(app: Path, dmg_root: Path, dmg_path: Path) -> None:
             "-format",
             "UDZO",
             str(dmg_path),
-        ]
+        ],
+        timeout=600,
     )
 
 
-def release_once(
-    *,
-    tag: str | None = None,
-    upload: bool = True,
-    prerelease: bool = False,
-    draft: bool = False,
-) -> dict:
-    with build_lock():
-        ensure_dirs()
-        identity = current_identity()
-        upstream = upstream_metadata(SOURCE_APP)
-        version = upstream["version"]
-        build_version = upstream["build"] * 1000 + PATCH_REVISION
-        tag = tag or f"v{version}-cleaner.{PATCH_REVISION}"
-        if RELEASE.exists():
-            shutil.rmtree(RELEASE)
-        artifacts = RELEASE / "artifacts"
+def expected_release_tag(version: str, patch_revision: int | None = None) -> str:
+    revision = PATCH_REVISION if patch_revision is None else patch_revision
+    return f"v{version}-cleaner.{revision}"
+
+
+def check_release_git_state(tag: str) -> str:
+    branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=ROOT).stdout.strip()
+    if branch != "main":
+        raise SyncError(f"release requires branch main, current branch is {branch}")
+    status = run(["git", "status", "--porcelain"], cwd=ROOT).stdout.strip()
+    if status:
+        raise SyncError(f"working tree is not clean; commit and push first:\n{status}")
+    run(["git", "fetch", "origin", "main"], cwd=ROOT)
+    head = run(["git", "rev-parse", "HEAD"], cwd=ROOT).stdout.strip()
+    origin_main = run(["git", "rev-parse", "origin/main"], cwd=ROOT).stdout.strip()
+    if head != origin_main:
+        raise SyncError(f"HEAD ({head}) != origin/main ({origin_main}); push before release")
+    local_tag = run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], cwd=ROOT, check=False)
+    if local_tag.returncode == 0:
+        raise SyncError(f"local git tag already exists: {tag}")
+    remote_tag = run(
+        ["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}"], cwd=ROOT, check=False
+    )
+    if remote_tag.returncode == 0 and (remote_tag.stdout or "").strip():
+        raise SyncError(f"remote git tag already exists: {tag}")
+    remote_release = run(
+        ["gh", "release", "view", tag, "--repo", GITHUB_REPO, "--json", "tagName,isDraft"],
+        check=False,
+    )
+    if remote_release.returncode == 0:
+        raise SyncError(f"GitHub release already exists for tag {tag}")
+    return head
+
+
+def build_release_bundle(tag: str | None, identity: dict, upstream: dict) -> dict:
+    version = upstream["version"]
+    build_version = upstream["build"] * 1000 + PATCH_REVISION
+    tag = tag or expected_release_tag(version)
+    if tag != expected_release_tag(version):
+        raise SyncError(
+            f"tag {tag} does not match expected {expected_release_tag(version)}"
+        )
+    ensure_dirs()
+    staging_base = STATE / "release-staging"
+    staging_base.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(tempfile.mkdtemp(prefix="build-", dir=str(staging_base)))
+    try:
+        artifacts = work_dir / "artifacts"
         artifacts.mkdir(parents=True)
         log(f"building arm64 release {tag} from Mole {version} ({upstream['build']})")
         app = stage_app(
@@ -1196,7 +2185,14 @@ def release_once(
             arch="arm64",
             feed_url=PUBLIC_FEED_URL,
             release=True,
-            staging_root=RELEASE / "staging",
+            staging_root=work_dir,
+        )
+        verify_app_bundle(
+            app,
+            profile="release",
+            identity=identity,
+            upstream=upstream,
+            expected_build=build_version,
         )
         zip_name = f"Cleaner-{version}-{build_version}-arm64.zip"
         dmg_name = f"Cleaner-{version}-{build_version}-arm64.dmg"
@@ -1216,7 +2212,8 @@ def release_once(
         )
         signature = sign_zip(KEYS / "sparkle_ed25519.seed", zip_path)
         download_url = f"{GITHUB_REPO_URL}/releases/download/{tag}/{zip_name}"
-        appcast_path.write_text(
+        atomic_write_text(
+            appcast_path,
             make_appcast(
                 version,
                 build_version,
@@ -1226,15 +2223,172 @@ def release_once(
                 feed_url=PUBLIC_FEED_URL,
                 download_url=download_url,
             ),
-            encoding="utf-8",
         )
-        create_release_dmg(app, RELEASE / "dmg-root", dmg_path)
+        create_release_dmg(app, work_dir / "dmg-root", dmg_path)
         sign_single_path(dmg_path, identity)
-        notes = release_notes(version, build_version, upstream)
-        state = {
+        shutil.rmtree(work_dir / "dmg-root", ignore_errors=True)
+        shutil.rmtree(work_dir / "app-staging", ignore_errors=True)
+
+        head = run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=False).stdout.strip()
+        fingerprint = input_fingerprint()
+        tracked_paths = [app, zip_path, dmg_path, appcast_path]
+        manifest_artifacts: dict[str, dict] = {}
+        for path in tracked_paths:
+            if path.is_file():
+                rel = str(path.relative_to(work_dir))
+                manifest_artifacts[rel] = {
+                    "size": path.stat().st_size,
+                    "sha256": sha256_file(path),
+                }
+        manifest = {
             "tag": tag,
             "version": version,
+            "upstream_version": upstream["version"],
             "upstream_build": upstream["build"],
+            "build": build_version,
+            "patch_revision": PATCH_REVISION,
+            "architecture": "arm64",
+            "feed_url": PUBLIC_FEED_URL,
+            "git_head_at_build": head,
+            "input_fingerprint": fingerprint["digest"],
+            "input_files": fingerprint["files"],
+            "artifacts": manifest_artifacts,
+            "built_at": datetime.now(timezone.utc).isoformat(),
+        }
+        atomic_write_json(work_dir / "manifest.json", manifest)
+        info = verify_release_directory(work_dir, identity=identity)
+        info["manifest"] = manifest
+    except BaseException:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
+
+    atomic_replace_dir(work_dir, RELEASE)
+    return {
+        "tag": tag,
+        "version": version,
+        "upstream_build": upstream["build"],
+        "build": build_version,
+        "patch_revision": PATCH_REVISION,
+        "architecture": "arm64",
+        "feed_url": PUBLIC_FEED_URL,
+        "dmg": str(RELEASE / "artifacts" / dmg_name),
+        "zip": str(RELEASE / "artifacts" / zip_name),
+        "appcast": str(RELEASE / "artifacts" / "appcast.xml"),
+        "uploaded": False,
+        "input_fingerprint": manifest["input_fingerprint"],
+    }
+
+
+def verify_remote_assets(tag: str, artifacts_dir: Path, expected_names: list[str]) -> dict:
+    info = run(
+        ["gh", "release", "view", tag, "--repo", GITHUB_REPO, "--json", "tagName,isDraft,isPrerelease,targetCommitish,assets,url"],
+        check=False,
+    )
+    if info.returncode != 0:
+        raise SyncError(f"cannot inspect GitHub release {tag}: {info.stderr.strip()}")
+    data = json.loads(info.stdout)
+    assets = data.get("assets") or []
+    asset_names = sorted(asset.get("name", "") for asset in assets)
+    if sorted(expected_names) != asset_names:
+        raise SyncError(f"release {tag} assets {asset_names} != expected {sorted(expected_names)}")
+
+    with tempfile.TemporaryDirectory(prefix="cleaner-gh-verify-") as temp_dir:
+        download_dir = Path(temp_dir)
+        for asset in assets:
+            name = asset["name"]
+            local_file = artifacts_dir / name
+            local_size = local_file.stat().st_size
+            local_sha = sha256_file(local_file)
+            if asset.get("size") is not None and asset["size"] != local_size:
+                raise SyncError(
+                    f"remote asset {name} size {asset['size']} != local {local_size}"
+                )
+            digest = asset.get("digest")
+            if isinstance(digest, str) and digest.startswith("sha256:"):
+                if digest.split(":", 1)[1].lower() != local_sha.lower():
+                    raise SyncError(f"remote asset {name} digest mismatch")
+        appcast_asset = next(a for a in assets if a["name"] == "appcast.xml")
+        result = subprocess.run(
+            [
+                "gh",
+                "api",
+                f"repos/{GITHUB_REPO}/releases/assets/{appcast_asset['id']}",
+                "-H",
+                "Accept: application/octet-stream",
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            raise SyncError(
+                f"failed to download draft appcast.xml asset: {result.stderr.decode('utf-8', 'replace').strip()}"
+            )
+        if result.stdout != (artifacts_dir / "appcast.xml").read_bytes():
+            raise SyncError("draft appcast.xml content differs from local appcast.xml")
+    return data
+
+
+def publish_release(
+    tag: str,
+    info: dict,
+    *,
+    prerelease: bool = False,
+    draft: bool = False,
+) -> dict:
+    head = check_release_git_state(tag)
+    verified = verify_release_directory(RELEASE)
+    manifest = json.loads((RELEASE / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("tag") != tag:
+        raise SyncError(f"prebuilt release tag {manifest.get('tag')} != requested {tag}")
+    if manifest.get("input_fingerprint") != input_fingerprint()["digest"]:
+        raise SyncError(
+            "prebuilt release was produced by a different script/asset fingerprint; rerun --build-only after committing"
+        )
+
+    artifacts_dir = RELEASE / "artifacts"
+    dmg_path = Path(verified["dmg"])
+    zip_path = Path(verified["zip"])
+    appcast_path = Path(verified["appcast"])
+    version = verified["version"]
+    build_version = verified["build"]
+    notes = release_notes(
+        version,
+        build_version,
+        {"version": manifest["upstream_version"], "build": manifest["upstream_build"]},
+    )
+    expected_names = [dmg_path.name, zip_path.name, appcast_path.name]
+    is_formal = not prerelease and not draft
+
+    args = [
+        "gh",
+        "release",
+        "create",
+        tag,
+        str(dmg_path),
+        str(zip_path),
+        str(appcast_path),
+        "--repo",
+        GITHUB_REPO,
+        "--title",
+        f"Cleaner {version} (build {build_version})",
+        "--notes",
+        notes,
+        "--target",
+        head,
+    ]
+    if prerelease:
+        args.append("--prerelease")
+    if draft or is_formal:
+        args.append("--draft")
+    elif not prerelease:
+        args.append("--latest")
+
+    state = json.loads((RELEASE / "release.json").read_text(encoding="utf-8")) if (RELEASE / "release.json").exists() else {}
+    state.update(
+        {
+            "tag": tag,
+            "version": version,
+            "upstream_build": manifest["upstream_build"],
             "build": build_version,
             "patch_revision": PATCH_REVISION,
             "architecture": "arm64",
@@ -1242,42 +2396,137 @@ def release_once(
             "dmg": str(dmg_path),
             "zip": str(zip_path),
             "appcast": str(appcast_path),
+            "input_fingerprint": manifest["input_fingerprint"],
+            "target_commit": head,
             "uploaded": False,
         }
-        if upload:
-            args = [
+    )
+
+    if is_formal:
+        try:
+            run(args)
+        except BaseException as exc:
+            cleanup_draft_release(tag)
+            raise SyncError(f"draft release creation failed: {exc}") from exc
+    else:
+        run(args)
+    if draft:
+        remote = verify_remote_assets(tag, artifacts_dir, expected_names)
+        if not remote.get("isDraft"):
+            raise SyncError(f"release {tag} expected to remain draft")
+        state["uploaded"] = True
+        state["draft"] = True
+        state["release_url"] = remote.get("url", f"{GITHUB_REPO_URL}/releases/tag/{tag}")
+        atomic_write_json(RELEASE / "release.json", state)
+        log(f"draft published: {state['release_url']}")
+        return state
+
+    if prerelease:
+        remote = verify_remote_assets(tag, artifacts_dir, expected_names)
+        state["uploaded"] = True
+        state["prerelease"] = True
+        state["release_url"] = remote.get("url", f"{GITHUB_REPO_URL}/releases/tag/{tag}")
+        atomic_write_json(RELEASE / "release.json", state)
+        log(f"prerelease published: {state['release_url']}")
+        return state
+
+    try:
+        remote_draft = verify_remote_assets(tag, artifacts_dir, expected_names)
+        if not remote_draft.get("isDraft"):
+            raise SyncError(f"expected {tag} to still be a draft before publishing")
+    except BaseException as exc:
+        cleanup_draft_release(tag)
+        raise SyncError(f"draft verification failed, draft release cleaned up: {exc}") from exc
+
+    run(
+        [
+            "gh",
+            "release",
+            "edit",
+            tag,
+            "--repo",
+            GITHUB_REPO,
+            "--draft=false",
+            "--prerelease=false",
+            "--latest=true",
+        ]
+    )
+    state["uploaded"] = True
+    state["draft"] = False
+    state["release_url"] = f"{GITHUB_REPO_URL}/releases/tag/{tag}"
+    atomic_write_json(RELEASE / "release.json", state)
+
+    latest = run(
+        ["gh", "api", f"repos/{GITHUB_REPO}/releases/latest"],
+        check=True,
+    )
+    latest_data = json.loads(latest.stdout)
+    if latest_data.get("tag_name") != tag:
+        raise SyncError(
+            f"GitHub latest tag is {latest_data.get('tag_name')}, expected {tag}"
+        )
+    public_info = verify_public_feed(
+        build_version,
+        expected_version=version,
+        expected_tag=tag,
+    )
+    state["verified_public_feed"] = True
+    state["public_build"] = public_info["build"]
+    atomic_write_json(RELEASE / "release.json", state)
+    log(f"published {tag}: {state['release_url']}")
+    return state
+
+
+def cleanup_draft_release(tag: str) -> None:
+    view = run(
+        ["gh", "release", "view", tag, "--repo", GITHUB_REPO, "--json", "isDraft"],
+        check=False,
+    )
+    if view.returncode != 0:
+        return
+    try:
+        data = json.loads(view.stdout)
+    except json.JSONDecodeError:
+        return
+    if data.get("isDraft"):
+        run(
+            [
                 "gh",
                 "release",
-                "create",
+                "delete",
                 tag,
-                str(dmg_path),
-                str(zip_path),
-                str(appcast_path),
                 "--repo",
                 GITHUB_REPO,
-                "--title",
-                f"Cleaner {version} (build {build_version})",
-                "--notes",
-                notes,
-            ]
-            if prerelease:
-                args.append("--prerelease")
-            if draft:
-                args.append("--draft")
-            elif not prerelease:
-                args.append("--latest")
-            result = run(args)
-            state["uploaded"] = True
-            state["release_url"] = (result.stdout or "").strip()
-            log(f"published {tag}: {state['release_url']}")
-            if not prerelease and not draft:
-                verify_public_feed(build_version)
-        atomic_replace_dir(app, RELEASE / "Cleaner.app")
-        (RELEASE / "release.json").write_text(
-            json.dumps(state, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
+                "--yes",
+                "--cleanup-tag",
+            ],
+            check=False,
         )
-        return state
+
+
+def release_once(
+    *,
+    tag: str | None = None,
+    upload: bool = True,
+    prerelease: bool = False,
+    draft: bool = False,
+) -> dict:
+    with build_lock():
+        ensure_dirs()
+        identity = current_identity()
+        upstream = upstream_metadata(SOURCE_APP)
+        expected_tag = expected_release_tag(upstream["version"])
+        if tag is not None and tag != expected_tag:
+            raise SyncError(f"tag {tag} does not match expected {expected_tag}")
+        if upload:
+            info = {"tag": tag or expected_tag}
+            return publish_release(
+                tag or expected_tag,
+                info,
+                prerelease=prerelease,
+                draft=draft,
+            )
+        return build_release_bundle(tag, identity, upstream)
 
 
 class FeedHandler(SimpleHTTPRequestHandler):
@@ -1292,20 +2541,28 @@ def serve_feed() -> None:
     )
     server = ThreadingHTTPServer(("127.0.0.1", FEED_PORT), handler)
     log(f"serving {FEED} at {FEED_BASE}")
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
 
 
 def daemon(interval: int) -> None:
     ensure_dirs()
-    if needs_rebuild():
-        try:
-            build_once(install=False)
-        except Exception as exc:
-            log(f"initial sync failed: {exc}")
     handler = lambda *args, **kwargs: FeedHandler(
         *args, directory=str(FEED), **kwargs
     )
-    server = ThreadingHTTPServer(("127.0.0.1", FEED_PORT), handler)
+    server = None
+    for attempt in range(30):
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", FEED_PORT), handler)
+            break
+        except OSError as exc:
+            log(f"feed port {FEED_PORT} not ready ({exc}), retry {attempt + 1}/30")
+            time.sleep(1)
+    if server is None:
+        raise SyncError(f"could not bind 127.0.0.1:{FEED_PORT} after retries")
+
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     log(f"serving {FEED} at {FEED_BASE}")
@@ -1319,12 +2576,171 @@ def daemon(interval: int) -> None:
             time.sleep(interval)
     except KeyboardInterrupt:
         log("sync daemon stopped")
+    finally:
         server.shutdown()
+        server.server_close()
+
+
+def build_once(*, install: bool = False) -> dict:
+    with build_lock():
+        return _build_once(install=install)
+
+
+def _build_once(*, install: bool = False) -> dict:
+    ensure_dirs()
+    identity = current_identity()
+    upstream = upstream_metadata(SOURCE_APP)
+    log(
+        f"building from Mole {upstream['version']} ({upstream['build']}), patch revision {PATCH_REVISION}"
+    )
+    staging_base = STATE / "staging"
+    staging_base.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(tempfile.mkdtemp(prefix="local-build-", dir=str(staging_base)))
+    state: dict = {}
+    previous_archives: set[str] = set()
+    try:
+        temp_app = stage_app(
+            identity,
+            upstream,
+            feed_url=f"{FEED_BASE}/appcast.xml",
+            release=False,
+            staging_root=work_dir,
+        )
+        verify_app_bundle(temp_app, profile="local", identity=identity)
+        build_version = upstream["build"] * 1000 + PATCH_REVISION
+        temp_zip = work_dir / f"Cleaner-{upstream['version']}-{build_version}.zip"
+        run(
+            [
+                "ditto",
+                "-c",
+                "-k",
+                "--sequesterRsrc",
+                "--keepParent",
+                str(temp_app),
+                str(temp_zip),
+            ]
+        )
+        zip_digest = sha256_file(temp_zip)
+        archive_name = (
+            f"Cleaner-{upstream['version']}-{build_version}-{zip_digest[:12]}.zip"
+        )
+        signature = sign_zip(KEYS / "sparkle_ed25519.seed", temp_zip)
+        appcast = make_appcast(
+            upstream["version"],
+            build_version,
+            archive_name,
+            signature,
+            temp_zip.stat().st_size,
+            feed_url=f"{FEED_BASE}/appcast.xml",
+        )
+        parse_and_verify_appcast(
+            appcast.encode("utf-8"),
+            expected_version=upstream["version"],
+            expected_build=build_version,
+            expected_url=f"{FEED_BASE}/{archive_name}",
+            expected_length=temp_zip.stat().st_size,
+            public_key_b64=(KEYS / "sparkle_ed25519.pub").read_text().strip(),
+            archive_path=temp_zip,
+        )
+        staged_zip = work_dir / archive_name
+        temp_zip.rename(staged_zip)
+        verify_zip_matches_app(staged_zip, temp_app)
+
+        existing_appcast = FEED / "appcast.xml"
+        if existing_appcast.exists():
+            try:
+                old_root = ET.fromstring(existing_appcast.read_bytes())
+                old_enclosure = old_root.find(".//enclosure")
+                if old_enclosure is not None and old_enclosure.attrib.get("url"):
+                    previous_archives.add(Path(old_enclosure.attrib["url"]).name)
+            except ET.ParseError:
+                pass
+
+        feed_zip = FEED / archive_name
+        if not feed_zip.exists():
+            incoming = FEED / f".{archive_name}.incoming.{os.getpid()}"
+            try:
+                shutil.copy2(staged_zip, incoming)
+                os.replace(incoming, feed_zip)
+            finally:
+                if incoming.exists():
+                    incoming.unlink()
+        atomic_write_text(FEED / "preview12.xml", appcast)
+        atomic_write_text(FEED / "appcast.xml", appcast)
+        atomic_replace_dir(temp_app, BUILD_APP)
+        if install:
+            install_copy(BUILD_APP, INSTALLED_APP)
+            prime_defaults()
+
+        fingerprint = input_fingerprint()
+        state = {
+            "version": upstream["version"],
+            "upstream_build": upstream["build"],
+            "build": build_version,
+            "patch_revision": PATCH_REVISION,
+            "archive": archive_name,
+            "archive_size": feed_zip.stat().st_size,
+            "archive_sha256": sha256_file(feed_zip),
+            "input_fingerprint": fingerprint["digest"],
+            "input_files": fingerprint["files"],
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        atomic_write_json(STATE / "state.json", state)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    keep = {state["archive"], *previous_archives}
+    for stale_zip in FEED.glob("Cleaner-*.zip"):
+        if stale_zip.name not in keep:
+            try:
+                stale_zip.unlink()
+            except OSError as exc:
+                log(f"warning: failed to remove stale local archive {stale_zip.name}: {exc}")
+    log(f"feed ready: {archive_name}")
+    return state
+
+
+def needs_rebuild() -> bool:
+    try:
+        upstream = upstream_metadata(SOURCE_APP, verify_signature=False)
+        state = json.loads((STATE / "state.json").read_text(encoding="utf-8"))
+        fingerprint = input_fingerprint()
+        if (
+            state.get("version") != upstream["version"]
+            or state.get("upstream_build") != upstream["build"]
+            or state.get("patch_revision") != PATCH_REVISION
+            or state.get("input_fingerprint") != fingerprint["digest"]
+        ):
+            return True
+        appcast_path = FEED / "appcast.xml"
+        if not appcast_path.exists():
+            return True
+        root = ET.fromstring(appcast_path.read_bytes())
+        build_text = root.findtext(f".//{{{SPARKLE_NS}}}version")
+        if build_text != str(state.get("build")):
+            return True
+        enclosure = root.find(".//enclosure")
+        if enclosure is None:
+            return True
+        archive_name = state.get("archive", "")
+        if Path(enclosure.attrib.get("url", "")).name != archive_name:
+            return True
+        archive_path = FEED / archive_name
+        if not archive_name or not archive_path.is_file():
+            return True
+        if archive_path.stat().st_size != state.get("archive_size"):
+            return True
+        if sha256_file(archive_path) != state.get("archive_sha256"):
+            return True
+        return False
+    except Exception:
+        return True
 
 
 def install_launch_agent() -> Path:
     agent_dir = Path.home() / "Library/LaunchAgents"
     agent_dir.mkdir(parents=True, exist_ok=True)
+    LOGS.mkdir(parents=True, exist_ok=True)
     label = "com.lwh.CleanerX.Sync"
     plist_path = agent_dir / f"{label}.plist"
     plist = {
@@ -1366,30 +2782,34 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    if args.command == "setup":
-        identity = setup_identity()
-        log(f"signing identity ready: {CERT_CN} root={identity['root_sha1']}")
-        return 0
-    if args.command == "build":
-        state = build_once(install=args.install)
-        log(json.dumps(state, ensure_ascii=False))
-        return 0
-    if args.command == "daemon":
-        daemon(args.interval)
-        return 0
-    if args.command == "install-agent":
-        path = install_launch_agent()
-        log(f"launch agent installed: {path}")
-        return 0
-    if args.command == "release":
-        state = release_once(
-            tag=args.tag,
-            upload=not args.build_only,
-            prerelease=args.prerelease,
-            draft=args.draft,
-        )
-        log(json.dumps(state, ensure_ascii=False, indent=2))
-        return 0
+    try:
+        if args.command == "setup":
+            identity = setup_identity()
+            log(f"signing identity ready: {CERT_CN} root={identity['root_sha1']}")
+            return 0
+        if args.command == "build":
+            state = build_once(install=args.install)
+            log(json.dumps(state, ensure_ascii=False))
+            return 0
+        if args.command == "daemon":
+            daemon(args.interval)
+            return 0
+        if args.command == "install-agent":
+            path = install_launch_agent()
+            log(f"launch agent installed: {path}")
+            return 0
+        if args.command == "release":
+            state = release_once(
+                tag=args.tag,
+                upload=not args.build_only,
+                prerelease=args.prerelease,
+                draft=args.draft,
+            )
+            log(json.dumps(state, ensure_ascii=False, indent=2))
+            return 0
+    except SyncError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        return 1
     return 1
 
 
