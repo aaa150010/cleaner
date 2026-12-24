@@ -491,3 +491,55 @@ class NetworkProxyTests(unittest.TestCase):
             self.assertEqual(cs.fetch_url_bytes("https://github.com/a/b/file"), b"<xml/>")
             self.assertEqual(len(calls), 2)
             self.assertIn("--proxy", calls[1])
+
+
+class RemoteAssetVerificationTests(unittest.TestCase):
+    def _fixture(self, base: Path) -> None:
+        artifacts = base / "artifacts"
+        artifacts.mkdir(exist_ok=True)
+        (artifacts / "a.dmg").write_bytes(b"dmg-bytes")
+        (artifacts / "a.zip").write_bytes(b"zip-bytes")
+        (artifacts / "appcast.xml").write_bytes(b"<rss/>")
+        self.digests = {
+            "a.dmg": "sha256:" + cs.sha256_bytes(b"dmg-bytes"),
+            "a.zip": "sha256:" + cs.sha256_bytes(b"zip-bytes"),
+            "appcast.xml": "sha256:" + cs.sha256_bytes(b"<rss/>"),
+        }
+
+    def test_remote_assets_pass_and_reject_digest_or_content_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self._fixture(base)
+            view_payload = {
+                "tagName": "v1.26.0-cleaner.5",
+                "isDraft": True,
+                "assets": [
+                    {"id": 1, "name": "a.dmg", "size": 9, "digest": self.digests["a.dmg"]},
+                    {"id": 2, "name": "a.zip", "size": 9, "digest": self.digests["a.zip"]},
+                    {"id": 3, "name": "appcast.xml", "size": 6, "digest": self.digests["appcast.xml"]},
+                ],
+            }
+
+            def make_run(view_obj, appcast_content=b"<rss/>"):
+                def fake_run(args, **kwargs):
+                    if "view" in args:
+                        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(view_obj), stderr="")
+                    if "download" in args:
+                        dir_path = Path(args[args.index("--dir") + 1])
+                        (dir_path / "appcast.xml").write_bytes(appcast_content)
+                        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                    raise AssertionError(f"unexpected command: {args}")
+                return fake_run
+
+            with mock.patch.object(cs, "run", side_effect=make_run(view_payload)):
+                cs.verify_remote_assets("v1.26.0-cleaner.5", base / "artifacts", ["a.dmg", "a.zip", "appcast.xml"])
+
+            bad_digest = json.loads(json.dumps(view_payload))
+            bad_digest["assets"][0]["digest"] = "sha256:" + "0" * 64
+            with mock.patch.object(cs, "run", side_effect=make_run(bad_digest)):
+                with self.assertRaises(cs.SyncError):
+                    cs.verify_remote_assets("v1.26.0-cleaner.5", base / "artifacts", ["a.dmg", "a.zip", "appcast.xml"])
+
+            with mock.patch.object(cs, "run", side_effect=make_run(view_payload, appcast_content=b"<tampered/>")):
+                with self.assertRaises(cs.SyncError):
+                    cs.verify_remote_assets("v1.26.0-cleaner.5", base / "artifacts", ["a.dmg", "a.zip", "appcast.xml"])

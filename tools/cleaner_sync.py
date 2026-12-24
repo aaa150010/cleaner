@@ -2351,23 +2351,25 @@ def verify_remote_assets(tag: str, artifacts_dir: Path, expected_names: list[str
             if isinstance(digest, str) and digest.startswith("sha256:"):
                 if digest.split(":", 1)[1].lower() != local_sha.lower():
                     raise SyncError(f"remote asset {name} digest mismatch")
-        appcast_asset = next(a for a in assets if a["name"] == "appcast.xml")
-        result = subprocess.run(
+        run(
             [
                 "gh",
-                "api",
-                f"repos/{GITHUB_REPO}/releases/assets/{appcast_asset['id']}",
-                "-H",
-                "Accept: application/octet-stream",
+                "release",
+                "download",
+                tag,
+                "--repo",
+                GITHUB_REPO,
+                "--pattern",
+                "appcast.xml",
+                "--dir",
+                str(download_dir),
             ],
-            capture_output=True,
-            timeout=60,
+            timeout=120,
         )
-        if result.returncode != 0:
-            raise SyncError(
-                f"failed to download draft appcast.xml asset: {result.stderr.decode('utf-8', 'replace').strip()}"
-            )
-        if result.stdout != (artifacts_dir / "appcast.xml").read_bytes():
+        downloaded_appcast = download_dir / "appcast.xml"
+        if not downloaded_appcast.is_file():
+            raise SyncError("downloaded draft appcast.xml file is missing")
+        if downloaded_appcast.read_bytes() != (artifacts_dir / "appcast.xml").read_bytes():
             raise SyncError("draft appcast.xml content differs from local appcast.xml")
     return data
 
