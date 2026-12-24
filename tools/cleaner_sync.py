@@ -2146,21 +2146,29 @@ def create_release_dmg(app: Path, dmg_root: Path, dmg_path: Path) -> None:
     write_use_instructions(dmg_root / "使用说明.txt")
     if dmg_path.exists():
         dmg_path.unlink()
-    run(
-        [
-            "hdiutil",
-            "create",
-            "-volname",
-            "Cleaner",
-            "-srcfolder",
-            str(dmg_root),
-            "-ov",
-            "-format",
-            "UDZO",
-            str(dmg_path),
-        ],
-        timeout=600,
-    )
+    command = [
+        "hdiutil",
+        "create",
+        "-volname",
+        "Cleaner",
+        "-srcfolder",
+        str(dmg_root),
+        "-ov",
+        "-format",
+        "UDZO",
+        str(dmg_path),
+    ]
+    for attempt in range(3):
+        result = run(command, check=False, timeout=600)
+        if result.returncode == 0 and dmg_path.is_file():
+            return
+        detail = (result.stderr or result.stdout or "").strip()
+        if attempt == 2:
+            raise SyncError(f"hdiutil create failed after 3 attempts: {detail}")
+        log(f"hdiutil create failed (attempt {attempt + 1}/3), retrying: {detail.splitlines()[-1] if detail else 'unknown error'}")
+        if dmg_path.exists():
+            dmg_path.unlink()
+        time.sleep(3)
 
 
 def expected_release_tag(version: str, patch_revision: int | None = None) -> str:
