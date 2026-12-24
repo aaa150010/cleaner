@@ -22,7 +22,7 @@ Cleaner 是从本机已安装的 `/Applications/Mole.app` 派生出来的本地�
 ## 文件
 
 - `tools/cleaner_sync.py`：身份初始化、反编译补丁、品牌资源替换、签名、Sparkle 归档、本地 feed、同步守护进程。
-- `Assets/AppIcon-1024.png`：1024 × 1024 的「蓝月环星」图标源图。
+- `Assets/AppIcon-1024.png`：1024 × 1024 的「蓝月环星」图标源图。深蓝底铺满四角，圆角由系统绘制，避免 Dock 叠加灰色外框。
 - `Assets/MoonRunner.png`：菜单栏透明动画序列，横排 10 帧，每帧 360 × 250。构建时从中提取默认 6 帧动画和静态图。
 
 本机运行状态位于 `~/Library/Application Support/CleanerSync/`，其中包含签名身份、Sparkle 密钥、构建缓存和本地更新 feed。私钥不应复制到其他机器。
@@ -42,7 +42,7 @@ python3 tools/verify_cleaner.py
 
 ```bash
 python3 tools/cleaner_sync.py release --build-only
-python3 tools/cleaner_sync.py release --tag v1.26.0-cleaner.3
+python3 tools/cleaner_sync.py release --tag v1.26.0-cleaner.4
 ```
 
 发布 feed 固定为：

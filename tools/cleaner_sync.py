@@ -56,7 +56,7 @@ LOCAL_TEAM = "CLEANERDEV"
 CERT_CN = "Cleaner Local Code Signing"
 FEED_PORT = 47832
 FEED_BASE = f"http://127.0.0.1:{FEED_PORT}"
-PATCH_REVISION = int(os.environ.get("CLEANER_PATCH_REVISION", "3"))
+PATCH_REVISION = int(os.environ.get("CLEANER_PATCH_REVISION", "4"))
 GITHUB_REPO = "aaa150010/cleaner"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 PUBLIC_FEED_URL = f"{GITHUB_REPO_URL}/releases/latest/download/appcast.xml"
@@ -500,7 +500,11 @@ def make_icns(source: Path, output: Path) -> None:
     with tempfile.TemporaryDirectory() as temp_dir:
         iconset = Path(temp_dir) / "Cleaner.iconset"
         iconset.mkdir()
-        image = Image.open(source).convert("RGBA")
+        # Transparent margins make macOS place a second rounded tile behind the Dock icon.
+        with Image.open(source) as original:
+            if original.convert("RGBA").getchannel("A").getextrema()[0] < 255:
+                raise SyncError(f"Use an opaque, full-bleed app icon: {source}")
+            image = original.convert("RGB")
         sizes = [
             (16, "icon_16x16.png"),
             (32, "icon_16x16@2x.png"),

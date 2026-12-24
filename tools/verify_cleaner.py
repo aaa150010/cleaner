@@ -9,6 +9,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from PIL import Image
 
 
 APP = Path("/Applications/Cleaner.app")
@@ -58,11 +59,13 @@ def main() -> int:
         "com.lwh.CleanerX.systemhelper" in info["SMPrivilegedExecutables"],
         "Cleaner helper requirement",
     )
-    check(
-        not (APP / "Contents/Resources/Cleaner.icns").exists()
-        or (APP / "Contents/Resources/Cleaner.icns").stat().st_size > 1000,
-        "Cleaner icon is present",
-    )
+    icon = APP / "Contents/Resources/Cleaner.icns"
+    check(icon.is_file(), "Cleaner icon is present")
+    with Image.open(icon) as image:
+        check(
+            image.convert("RGBA").getchannel("A").getextrema()[0] == 255,
+            "Cleaner icon has no transparent padding",
+        )
 
     main_binary = (APP / "Contents/MacOS/Cleaner").read_bytes()
     check(b"com.tw93.MoleApp" not in main_binary, "old bundle ID removed from main binary")
