@@ -610,3 +610,84 @@ class LocalArchModeTests(unittest.TestCase):
                 run_mock.return_value = subprocess.CompletedProcess([], 0, stdout="x86_64\n", stderr="")
                 with self.assertRaises(cs.SyncError):
                     cs.verify_app_architectures(app, ["arm64"], exact=False)
+
+
+class ManifestVerificationModeTests(unittest.TestCase):
+    def test_release_directory_verifies_artifact_hashes_even_if_script_fingerprint_differs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            release_dir = base / "release"
+            artifacts = release_dir / "artifacts"
+            artifacts.mkdir(parents=True)
+            # Mock heavy bundle/DMG checks while keeping manifest hash checks real.
+            app = release_dir / "Cleaner.app"
+            app.mkdir()
+            zip_path = artifacts / "Cleaner-1.26.0-445005-arm64.zip"
+            dmg_path = artifacts / "Cleaner-1.26.0-445005-arm64.dmg"
+            appcast_path = artifacts / "appcast.xml"
+            zip_path.write_bytes(b"zip")
+            dmg_path.write_bytes(b"dmg")
+            appcast_path.write_bytes(b"xml")
+            manifest = {
+                "tag": "v1.26.0-cleaner.5",
+                "build": 445005,
+                "input_fingerprint": "build-time-script-hash",
+                "artifacts": {
+                    "artifacts/Cleaner-1.26.0-445005-arm64.zip": {
+                        "size": 3,
+                        "sha256": cs.sha256_bytes(b"zip"),
+                    },
+                    "artifacts/Cleaner-1.26.0-445005-arm64.dmg": {
+                        "size": 3,
+                        "sha256": cs.sha256_bytes(b"dmg"),
+                    },
+                    "artifacts/appcast.xml": {
+                        "size": 3,
+                        "sha256": cs.sha256_bytes(b"xml"),
+                    },
+                },
+            }
+            (release_dir / "manifest.json").write_text(json.dumps(manifest))
+            app_meta = {
+                "version": "1.26.0",
+                "build": 445005,
+                "patch_revision": 5,
+                "profile": "release",
+                "arch": "arm64",
+            }
+            with mock.patch.object(
+                cs, "verify_app_bundle", return_value=app_meta
+            ), mock.patch.object(
+                cs,
+                "verify_zip_matches_app",
+                return_value={"zip_sha256": cs.sha256_bytes(b"zip"), "zip_size": 3},
+            ), mock.patch.object(
+                cs,
+                "verify_dmg_contents",
+                return_value={"dmg_sha256": cs.sha256_bytes(b"dmg"), "dmg_size": 3},
+            ), mock.patch.object(
+                cs, "parse_and_verify_appcast", return_value={"build": 445005}
+            ), mock.patch.object(
+                cs, "current_identity", return_value={}
+            ), mock.patch.object(
+                cs,
+                "KEYS",
+                release_dir,
+            ), mock.patch.object(
+                cs.Path, "read_text", wraps=Path.read_text
+            ):
+                # Stub SUPublicEDKey read via mock open on KEYS path.
+                orig_read_text = Path.read_text
+                def fake_read_text(self, *args, **kwargs):
+                    if self.name == "sparkle_ed25519.pub":
+                        return "test-public-key\n"
+                    return orig_read_text(self, *args, **kwargs)
+                with mock.patch.object(Path, "read_text", fake_read_text), mock.patch.object(
+                    cs, "input_fingerprint", return_value={"digest": "new-script-hash"}
+                ):
+                    result = cs.verify_release_directory(release_dir)
+                    self.assertEqual(result["tag"], "v1.26.0-cleaner.5")
+                    with self.assertRaises(cs.SyncError):
+                        cs.verify_release_directory(
+                            release_dir, require_current_fingerprint=True
+                        )

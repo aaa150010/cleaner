@@ -1944,7 +1944,12 @@ def verify_dmg_contents(
     return {"dmg_sha256": sha256_file(dmg_path), "dmg_size": dmg_path.stat().st_size}
 
 
-def verify_release_directory(release_dir: Path, identity: dict | None = None) -> dict:
+def verify_release_directory(
+    release_dir: Path,
+    identity: dict | None = None,
+    *,
+    require_current_fingerprint: bool = False,
+) -> dict:
     identity = identity or current_identity()
     release_dir = Path(release_dir)
     app = release_dir / "Cleaner.app"
@@ -1979,7 +1984,10 @@ def verify_release_directory(release_dir: Path, identity: dict | None = None) ->
         raise SyncError(f"manifest tag {manifest.get('tag')} != {tag}")
     if manifest.get("build") != app_meta["build"]:
         raise SyncError(f"manifest build {manifest.get('build')} != {app_meta['build']}")
-    if manifest.get("input_fingerprint") != input_fingerprint()["digest"]:
+    if (
+        require_current_fingerprint
+        and manifest.get("input_fingerprint") != input_fingerprint()["digest"]
+    ):
         raise SyncError("release manifest input fingerprint differs from current script/assets")
 
     expected_files = {
@@ -2397,7 +2405,9 @@ def publish_release(
     draft: bool = False,
 ) -> dict:
     head = check_release_git_state(tag)
-    verified = verify_release_directory(RELEASE)
+    verified = verify_release_directory(
+        RELEASE, require_current_fingerprint=True
+    )
     manifest = json.loads((RELEASE / "manifest.json").read_text(encoding="utf-8"))
     if manifest.get("tag") != tag:
         raise SyncError(f"prebuilt release tag {manifest.get('tag')} != requested {tag}")
