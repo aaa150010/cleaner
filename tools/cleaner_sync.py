@@ -444,14 +444,21 @@ def thin_app_to_arm64(app: Path) -> list[str]:
     return thinned
 
 
-def verify_app_architectures(app: Path, expected: list[str] | None = None) -> dict[str, list[str]]:
+def verify_app_architectures(
+    app: Path, expected: list[str] | None = None, *, exact: bool = True
+) -> dict[str, list[str]]:
     target = ["arm64"] if expected is None else expected
     found: dict[str, list[str]] = {}
     for path in sorted(app.rglob("*")):
         if not is_macho_file(path):
             continue
         archs = run(["lipo", "-archs", str(path)]).stdout.split()
-        if sorted(archs) != sorted(target):
+        mismatch = (
+            sorted(archs) != sorted(target)
+            if exact
+            else not set(target).issubset(set(archs))
+        )
+        if mismatch:
             raise SyncError(
                 f"unexpected architectures for {path.relative_to(app)}: {archs}, expected {target}"
             )
@@ -1693,11 +1700,12 @@ def verify_app_bundle(
     expected_build: int | None = None,
     strict_preview: bool = True,
     strict_resources: bool = True,
+    require_exact_arm64: bool = True,
 ) -> dict:
     if not app.is_dir():
         raise SyncError(f"app bundle missing: {app}")
     run(["codesign", "--verify", "--deep", "--strict", str(app)])
-    verify_app_architectures(app, ["arm64"])
+    verify_app_architectures(app, ["arm64"], exact=require_exact_arm64)
 
     info = read_plist(app / "Contents/Info.plist")
     if info.get("CFBundleIdentifier") != BUNDLE_ID:
@@ -1856,7 +1864,7 @@ def verify_app_bundle(
         "upstream_build": int(upstream_build_text),
         "patch_revision": int(patch_revision_text),
         "profile": profile,
-        "arch": "arm64",
+        "arch": "arm64" if require_exact_arm64 else "universal-with-arm64",
     }
 
 
@@ -2659,7 +2667,12 @@ def _build_once(*, install: bool = False) -> dict:
             release=False,
             staging_root=work_dir,
         )
-        verify_app_bundle(temp_app, profile="local", identity=identity)
+        verify_app_bundle(
+            temp_app,
+            profile="local",
+            identity=identity,
+            require_exact_arm64=False,
+        )
         build_version = upstream["build"] * 1000 + PATCH_REVISION
         temp_zip = work_dir / f"Cleaner-{upstream['version']}-{build_version}.zip"
         run(

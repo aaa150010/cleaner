@@ -591,3 +591,22 @@ class Pkcs12CompatibilityTests(unittest.TestCase):
             self.assertEqual(len(pkcs12_calls), 2)
             self.assertNotIn("-legacy", pkcs12_calls[0])
             self.assertIn("-legacy", pkcs12_calls[1])
+
+
+class LocalArchModeTests(unittest.TestCase):
+    def test_local_profile_allows_universal_arm64_x86_64_but_rejects_x86_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "Cleaner.app"
+            macos = app / "Contents/MacOS"
+            macos.mkdir(parents=True)
+            exe = macos / "Cleaner"
+            exe.write_bytes(b"\xca\xfe\xba\xbe" + b"\x00" * 64)
+            with mock.patch.object(cs, "run") as run_mock:
+                run_mock.return_value = subprocess.CompletedProcess([], 0, stdout="x86_64 arm64\n", stderr="")
+                found = cs.verify_app_architectures(app, ["arm64"], exact=False)
+                self.assertIn("Contents/MacOS/Cleaner", found)
+                with self.assertRaises(cs.SyncError):
+                    cs.verify_app_architectures(app, ["arm64"], exact=True)
+                run_mock.return_value = subprocess.CompletedProcess([], 0, stdout="x86_64\n", stderr="")
+                with self.assertRaises(cs.SyncError):
+                    cs.verify_app_architectures(app, ["arm64"], exact=False)
