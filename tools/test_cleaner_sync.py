@@ -315,7 +315,7 @@ class AtomicAndRebuildTests(unittest.TestCase):
             thin = Path(tmp) / "Mole-arm64"
             cs.run(["lipo", "/Applications/Mole.app/Contents/MacOS/Mole", "-thin", "arm64", "-output", str(thin)])
             verified = cs.verify_patch_anchors(thin, ("arm64",))
-            self.assertEqual(len(verified), 11)
+            self.assertEqual(len(verified), 9)
 
 
 class SignatureAndTagTests(unittest.TestCase):

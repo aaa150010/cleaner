@@ -2,7 +2,7 @@
 
 Cleaner 是从本机已安装的 `/Applications/Mole.app` 派生出来的本地图形版应用。它复用 Mole 的原始 SwiftUI/AppKit 可执行文件、界面、交互和功能实现，只修改品牌、图标、Bundle/Helper 身份、Sparkle 更新源和会员限制。
 
-当前构建基于 Mole GUI `1.26.0 (445)`，当前发布构建号为 `445007`（`PATCH_REVISION` 为 `7`，构建号规则为上游构建号 × 1000 + `PATCH_REVISION`），产物安装到 `/Applications/Cleaner.app`。原版 Mole 保持只读，继续作为更新同步的上游来源。
+当前构建基于 Mole GUI `1.26.2 (450)`，当前发布构建号为 `450007`（`PATCH_REVISION` 为 `7`，构建号规则为上游构建号 × 1000 + `PATCH_REVISION`），产物安装到 `/Applications/Cleaner.app`。原版 Mole 保持只读，继续作为更新同步的上游来源。
 
 ## 已实现
 

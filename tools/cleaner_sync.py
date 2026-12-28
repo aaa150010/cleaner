@@ -100,8 +100,8 @@ MAIN_PATTERNS = [
     },
     {
         "name": "license_status_setter",
-        "find": "f85fbca9f65701a9f44f02a9fd7b03a9fdc30091ff4301d1f30300aa000080d2e42e009475000090b532149108805ff8082140f9e90308aa107500d0106646f9",
-        "replace": "c0035fd6f65701a9f44f02a9fd7b03a9fdc30091ff4301d1f30300aa000080d2e42e009475000090b532149108805ff8082140f9e90308aa107500d0106646f9",
+        "find": "f85fbca9f65701a9f44f02a9fd7b03a9fdc30091ff4301d1f30300aa000080d2e42e0094",
+        "replace": "c0035fd6f65701a9f44f02a9fd7b03a9fdc30091ff4301d1f30300aa000080d2e42e0094",
     },
     {
         "name": "x86_license_gate_licensed",
@@ -123,33 +123,24 @@ MAIN_PATTERNS = [
     },
     {
         "name": "settings_license_action_noop",
-        "find": "a0ffffd000b02c9101feffd021803a91c718cb17",
-        "replace": "a0ffffd000b02c9101feffd021803a91c0035fd6",
+        "find": "a0fffff000901791e1fdfff021603291a0a4ca17",
+        "replace": "a0fffff000901791e1fdfff021603291c0035fd6",
     },
     {
-        "name": "onboarding_completed_default",
-        "find": "020141b200008052610280d20100faf2030080d278812494",
-        "replace": "020141b220008052610280d20100faf2030080d278812494",
-    },
-    {
-        "name": "onboarding_completed_default_view",
-        "find": "020141b200008052610280d20100faf2030080d2e96c2494",
-        "replace": "020141b220008052610280d20100faf2030080d2e96c2494",
-    },
-    {
-        "name": "onboarding_completed_default_view_2",
-        "find": "020141b200008052610280d20100faf2030080d292772294",
-        "replace": "020141b220008052610280d20100faf2030080d292772294",
+        "name": "onboarding_completed_defaults",
+        "find": "08c10d91088100d1020141b200008052610280d20100faf2030080d2",
+        "replace": "08c10d91088100d1020141b220008052610280d20100faf2030080d2",
+        "count": 3,
     },
     {
         "name": "onboarding_completed_default_settings",
-        "find": "020141b200008052030080d27d781894",
-        "replace": "020141b220008052030080d27d781894",
+        "find": "08c10d91088100d161027fb2020141b200008052030080d2",
+        "replace": "08c10d91088100d161027fb2020141b220008052030080d2",
     },
     {
         "name": "runner_renderer_not_template",
-        "find": "e0031aaa220080527a0f2694",
-        "replace": "e0031aaa020080527a0f2694",
+        "find": "e0031aaa2200805256d72694",
+        "replace": "e0031aaa0200805256d72694",
     },
 ]
 
@@ -2208,8 +2199,8 @@ def release_notes(version: str, build: int, upstream: dict) -> str:
             f"Cleaner {version} (build {build})",
             f"基于 Mole {upstream['version']} ({upstream['build']}) 构建。",
             "",
-            "本次更新修复应用覆盖安装后 Dock/Finder 图标可能因目录修改时间未更新而残留旧图标缓存的问题，并将 Mole 1.26 新增的棕色/浅色备选 App 图标（AppIconBrownDark/Light）统一替换为蓝月环星图标。",
-            "包含主程序执行权限强制检查、补丁锚点预检、严格 arm64 裁剪以及草稿核验后再正式发布的流程加固。",
+            "本次更新同步 Mole 上游界面与功能改进，并适配许可证、首次引导和界面渲染相关补丁锚点。",
+            "继续复用 Mole 原始 GUI 实现，保留 Cleaner 品牌、蓝月环星图标、完整免费功能和空会员入口。",
             "",
             "首次安装请下载 DMG，把 Cleaner.app 拖到 Applications。",
             "本版本使用本机自签证书，没有 Apple Developer ID 公证；",
