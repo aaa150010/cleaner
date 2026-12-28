@@ -35,6 +35,11 @@ def main() -> int:
     )
     parser.add_argument("--release-dir", type=Path, default=RELEASE)
     parser.add_argument("--app", type=Path, default=INSTALLED_APP)
+    parser.add_argument(
+        "--require-current-fingerprint",
+        action="store_true",
+        help="release mode: also require the manifest fingerprint to match current scripts/assets",
+    )
     args = parser.parse_args()
 
     try:
@@ -52,11 +57,22 @@ def main() -> int:
             return 0
 
         if args.mode == "release":
-            info = verify_release_directory(args.release_dir, identity=current_identity())
+            info = verify_release_directory(
+                args.release_dir,
+                identity=current_identity(),
+                require_current_fingerprint=args.require_current_fingerprint,
+            )
             check(Path(info["zip"]).is_file(), f"release ZIP verified: {Path(info['zip']).name}")
             check(Path(info["dmg"]).is_file(), f"release DMG verified: {Path(info['dmg']).name}")
             check(True, f"appcast build and Ed25519 signature verified for build {info['build']}")
-            check(True, f"manifest SHA-256 and input fingerprint verified for tag {info['tag']}")
+            check(True, f"manifest artifact hashes verified for tag {info['tag']}")
+            if args.require_current_fingerprint:
+                check(True, "current source fingerprint matches release manifest")
+            else:
+                check(
+                    True,
+                    "historical manifest verified; use --require-current-fingerprint for current source match",
+                )
             print("all release checks passed")
             return 0
 

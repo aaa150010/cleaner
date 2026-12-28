@@ -390,12 +390,16 @@ class PublishGuardTests(unittest.TestCase):
             for name in ("a.dmg", "a.zip", "appcast.xml"):
                 (artifacts / name).write_bytes(b"payload")
             manifest = {
+                "schema_version": 2,
                 "tag": "v1.26.0-cleaner.5",
                 "version": "1.26.0",
                 "upstream_version": "1.26.0",
                 "upstream_build": 445,
                 "build": 445005,
                 "patch_revision": 5,
+                "git_head_at_build": "abc123",
+                "git_tree_at_build": "tree123",
+                "source_dirty": False,
                 "input_fingerprint": "fp",
             }
             (release_dir / "manifest.json").write_text(json.dumps(manifest))
@@ -421,6 +425,17 @@ class PublishGuardTests(unittest.TestCase):
             ), mock.patch.object(
                 cs, "input_fingerprint", return_value={"digest": "fp"}
             ), mock.patch.object(
+                cs.cleaner_provenance,
+                "git_state",
+                return_value={
+                    "branch": "main",
+                    "head": "abc123",
+                    "tree": "tree123",
+                    "dirty": False,
+                    "status": "",
+                    "status_lines": [],
+                },
+            ), mock.patch.object(
                 cs, "release_notes", return_value="notes"
             ), mock.patch.object(
                 cs, "run", side_effect=fake_run
@@ -440,7 +455,14 @@ class PublishGuardTests(unittest.TestCase):
     def test_publish_rejects_fingerprint_mismatch_before_any_gh_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             release_dir = Path(tmp)
-            manifest = {"tag": "v1.26.0-cleaner.5", "input_fingerprint": "old-fp"}
+            manifest = {
+                "schema_version": 2,
+                "tag": "v1.26.0-cleaner.5",
+                "git_head_at_build": "abc123",
+                "git_tree_at_build": "tree123",
+                "source_dirty": False,
+                "input_fingerprint": "old-fp",
+            }
             (release_dir / "manifest.json").write_text(json.dumps(manifest))
             with mock.patch.object(cs, "RELEASE", release_dir), mock.patch.object(
                 cs, "check_release_git_state", return_value="abc123"
@@ -450,6 +472,17 @@ class PublishGuardTests(unittest.TestCase):
                 return_value={"tag": "v1.26.0-cleaner.5"},
             ), mock.patch.object(
                 cs, "input_fingerprint", return_value={"digest": "new-fp"}
+            ), mock.patch.object(
+                cs.cleaner_provenance,
+                "git_state",
+                return_value={
+                    "branch": "main",
+                    "head": "abc123",
+                    "tree": "tree123",
+                    "dirty": False,
+                    "status": "",
+                    "status_lines": [],
+                },
             ), mock.patch.object(cs, "run") as run_mock:
                 with self.assertRaises(cs.SyncError):
                     cs.publish_release("v1.26.0-cleaner.5", {})
@@ -470,27 +503,40 @@ class NetworkProxyTests(unittest.TestCase):
     def test_git_network_args_injects_proxy_only_for_git(self):
         with mock.patch.object(cs, "network_proxy", return_value="http://127.0.0.1:7897"):
             args = cs.git_network_args(["git", "fetch", "origin", "main"])
-            self.assertEqual(args[:4], ["git", "-c", "http.proxy=http://127.0.0.1:7897", "fetch"])
+            self.assertEqual(
+                args,
+                [
+                    "git",
+                    "-c",
+                    "http.proxy=http://127.0.0.1:7897",
+                    "-c",
+                    "https.proxy=http://127.0.0.1:7897",
+                    "fetch",
+                    "origin",
+                    "main",
+                ],
+            )
             gh_args = cs.git_network_args(["gh", "release", "view"])
             self.assertEqual(gh_args, ["gh", "release", "view"])
         with mock.patch.object(cs, "network_proxy", return_value=None):
             self.assertEqual(cs.git_network_args(["git", "fetch"]), ["git", "fetch"])
 
-    def test_fetch_url_bytes_falls_back_to_proxy_for_github(self):
+    def test_fetch_url_bytes_prefers_proxy_and_falls_back_to_direct(self):
         calls = []
 
         def fake_run(command, **kwargs):
             calls.append(command)
             if "--proxy" in command:
-                return subprocess.CompletedProcess(command, 0, stdout=b"<xml/>", stderr=b"")
-            return subprocess.CompletedProcess(command, 28, stdout=b"", stderr=b"timeout")
+                return subprocess.CompletedProcess(command, 28, stdout=b"", stderr=b"proxy timeout")
+            return subprocess.CompletedProcess(command, 0, stdout=b"<xml/>", stderr=b"")
 
         with mock.patch.object(cs, "network_proxy", return_value="http://127.0.0.1:7897"), mock.patch.object(
             cs, "run", side_effect=fake_run
         ):
             self.assertEqual(cs.fetch_url_bytes("https://github.com/a/b/file"), b"<xml/>")
             self.assertEqual(len(calls), 2)
-            self.assertIn("--proxy", calls[1])
+            self.assertIn("--proxy", calls[0])
+            self.assertIn("--noproxy", calls[1])
 
 
 class RemoteAssetVerificationTests(unittest.TestCase):
@@ -526,7 +572,13 @@ class RemoteAssetVerificationTests(unittest.TestCase):
                         return subprocess.CompletedProcess(args, 0, stdout=json.dumps(view_obj), stderr="")
                     if "download" in args:
                         dir_path = Path(args[args.index("--dir") + 1])
-                        (dir_path / "appcast.xml").write_bytes(appcast_content)
+                        pattern = args[args.index("--pattern") + 1]
+                        content = (
+                            appcast_content
+                            if pattern == "appcast.xml"
+                            else (base / "artifacts" / pattern).read_bytes()
+                        )
+                        (dir_path / pattern).write_bytes(content)
                         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
                     raise AssertionError(f"unexpected command: {args}")
                 return fake_run
