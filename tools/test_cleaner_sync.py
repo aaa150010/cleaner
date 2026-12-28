@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -296,7 +297,13 @@ class AtomicAndRebuildTests(unittest.TestCase):
                 cs, "upstream_metadata", return_value={"version": "1.26.0", "build": 445, "revision": ""}
             ), mock.patch.object(
                 cs, "input_fingerprint", return_value=fingerprint
-            ):
+            ) as input_fingerprint:
+                self.assertFalse(
+                    cs.needs_rebuild(
+                        fingerprint["digest"], archive_audit=cs.FeedArchiveAudit()
+                    )
+                )
+                input_fingerprint.assert_not_called()
                 self.assertFalse(cs.needs_rebuild())
                 archive.write_bytes(b"tampered-zip!!")
                 self.assertTrue(cs.needs_rebuild())
@@ -316,6 +323,158 @@ class AtomicAndRebuildTests(unittest.TestCase):
             cs.run(["lipo", "/Applications/Mole.app/Contents/MacOS/Mole", "-thin", "arm64", "-output", str(thin)])
             verified = cs.verify_patch_anchors(thin, ("arm64",))
             self.assertEqual(len(verified), 9)
+
+
+class FeedArchiveAuditTests(unittest.TestCase):
+    def test_unchanged_archive_reuses_digest_until_file_identity_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "Cleaner.zip"
+            archive.write_bytes(b"valid")
+            digest = cs.sha256_file(archive)
+            audit = cs.FeedArchiveAudit()
+
+            with mock.patch.object(cs, "sha256_file", wraps=cs.sha256_file) as sha256:
+                self.assertTrue(audit.matches(archive, 5, digest))
+                self.assertTrue(audit.matches(archive, 5, digest))
+                self.assertEqual(sha256.call_count, 1)
+
+                # A same-size, same-mtime replacement still has a different identity.
+                replacement = archive.with_suffix(".incoming")
+                replacement.write_bytes(b"other")
+                original = archive.stat()
+                os.utime(
+                    replacement, ns=(original.st_atime_ns, original.st_mtime_ns)
+                )
+                replacement.replace(archive)
+
+                self.assertFalse(audit.matches(archive, 5, digest))
+                self.assertEqual(sha256.call_count, 2)
+
+    def test_periodic_check_rereads_archive_even_when_metadata_matches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "Cleaner.zip"
+            archive.write_bytes(b"valid")
+            digest = cs.sha256_file(archive)
+            audit = cs.FeedArchiveAudit()
+
+            with mock.patch.object(
+                cs, "_archive_identity", return_value=(1, 2, 5, 3, 4)
+            ), mock.patch.object(
+                cs.time, "monotonic", return_value=100.0
+            ) as now, mock.patch.object(
+                cs, "sha256_file", wraps=cs.sha256_file
+            ) as sha256:
+                self.assertTrue(audit.matches(archive, 5, digest))
+                archive.write_bytes(b"other")
+
+                now.return_value = 699.0
+                self.assertTrue(audit.matches(archive, 5, digest))
+                self.assertEqual(sha256.call_count, 1)
+                self.assertFalse(cs.FeedArchiveAudit().matches(archive, 5, digest))
+
+                now.return_value = 700.0
+                self.assertFalse(audit.matches(archive, 5, digest))
+                self.assertEqual(sha256.call_count, 3)
+
+    def test_change_to_expected_digest_cannot_reuse_previous_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "Cleaner.zip"
+            archive.write_bytes(b"valid")
+            digest = cs.sha256_file(archive)
+            audit = cs.FeedArchiveAudit()
+
+            with mock.patch.object(cs, "sha256_file", wraps=cs.sha256_file) as sha256:
+                self.assertTrue(audit.matches(archive, 5, digest))
+                self.assertFalse(audit.matches(archive, 5, "wrong-digest"))
+                self.assertTrue(audit.matches(archive, 5, digest))
+                self.assertEqual(sha256.call_count, 3)
+
+    def test_same_name_feed_archive_is_replaced_only_by_a_verified_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            staged = base / "stage.zip"
+            staged.write_bytes(b"valid")
+            digest = cs.sha256_file(staged)
+            destination = base / "Cleaner.zip"
+            destination.write_bytes(b"other")
+
+            def copy_incorrect_bytes(_source, incoming):
+                incoming.write_bytes(b"wrong")
+
+            with mock.patch.object(cs.shutil, "copy2", side_effect=copy_incorrect_bytes):
+                with self.assertRaisesRegex(cs.SyncError, "does not match verified ZIP"):
+                    cs._publish_local_archive(staged, destination, digest)
+            self.assertEqual(destination.read_bytes(), b"other")
+            self.assertFalse(list(base.glob(".*.incoming.*")))
+
+            cs._publish_local_archive(staged, destination, digest)
+            self.assertEqual(destination.read_bytes(), b"valid")
+            with mock.patch.object(cs.shutil, "copy2") as copy:
+                cs._publish_local_archive(staged, destination, digest)
+                copy.assert_not_called()
+
+
+class DaemonPollingTests(unittest.TestCase):
+    def test_healthy_heartbeat_is_throttled_and_failure_states_write_immediately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = 1000.0
+            written_statuses = []
+
+            def sleep(seconds):
+                nonlocal clock
+                if clock == 1120.0:
+                    raise KeyboardInterrupt
+                clock += seconds
+
+            def write_sync_status(_path, status):
+                written_statuses.append((clock, status.status))
+
+            with mock.patch.multiple(
+                cs,
+                STATE=Path(tmp),
+                ensure_dirs=mock.DEFAULT,
+                log=mock.DEFAULT,
+                ThreadingHTTPServer=mock.DEFAULT,
+            ), mock.patch.object(
+                cs.threading, "Thread"
+            ), mock.patch.object(
+                cs, "input_fingerprint", return_value={"digest": "fp"}
+            ) as fingerprint, mock.patch.object(
+                cs,
+                "needs_rebuild",
+                side_effect=[False, False, True, False, False, False, False],
+            ) as needs_rebuild, mock.patch.object(
+                cs, "build_once", side_effect=cs.SyncError("build failed")
+            ), mock.patch.object(
+                cs.time, "monotonic", side_effect=lambda: clock
+            ), mock.patch.object(
+                cs.time, "time", side_effect=lambda: clock
+            ), mock.patch.object(
+                cs.time, "sleep", side_effect=sleep
+            ), mock.patch.object(
+                cs.cleaner_health, "write_sync_status", side_effect=write_sync_status
+            ):
+                cs.daemon(20)
+
+            self.assertEqual(fingerprint.call_count, 8)
+            self.assertEqual(needs_rebuild.call_count, 7)
+            first_audit = needs_rebuild.call_args_list[0].kwargs["archive_audit"]
+            self.assertTrue(
+                all(
+                    call == mock.call("fp", archive_audit=first_audit)
+                    for call in needs_rebuild.call_args_list
+                )
+            )
+            self.assertEqual(
+                written_statuses,
+                [
+                    (1000.0, "healthy"),
+                    (1040.0, "building"),
+                    (1040.0, "backoff"),
+                    (1060.0, "healthy"),
+                    (1120.0, "healthy"),
+                ],
+            )
 
 
 class SignatureAndTagTests(unittest.TestCase):
@@ -707,6 +866,15 @@ class ManifestVerificationModeTests(unittest.TestCase):
                 "profile": "release",
                 "arch": "arm64",
             }
+
+            @contextmanager
+            def fake_verified_dmg(path, reference_app, identity):
+                yield (
+                    {"dmg_sha256": cs.sha256_bytes(b"dmg"), "dmg_size": 3},
+                    app,
+                    cs._artifact_file_state(path),
+                )
+
             with mock.patch.object(
                 cs, "verify_app_bundle", return_value=app_meta
             ), mock.patch.object(
@@ -715,8 +883,8 @@ class ManifestVerificationModeTests(unittest.TestCase):
                 return_value={"zip_sha256": cs.sha256_bytes(b"zip"), "zip_size": 3},
             ), mock.patch.object(
                 cs,
-                "verify_dmg_contents",
-                return_value={"dmg_sha256": cs.sha256_bytes(b"dmg"), "dmg_size": 3},
+                "_verified_dmg",
+                side_effect=fake_verified_dmg,
             ), mock.patch.object(
                 cs, "parse_and_verify_appcast", return_value={"build": 445005}
             ), mock.patch.object(

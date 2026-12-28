@@ -10,6 +10,7 @@ import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,7 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import format_datetime
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
@@ -38,6 +39,7 @@ from cleaner import network as cleaner_network
 from cleaner import patches as cleaner_patches
 from cleaner import provenance as cleaner_provenance
 from cleaner import schema as cleaner_schema
+from cleaner import timing as cleaner_timing
 from cleaner import verify as cleaner_verify
 from cleaner.errors import SyncError
 
@@ -180,17 +182,18 @@ def run(
         if proxy:
             env = cleaner_network.proxy_environment(proxy)
     try:
-        result = subprocess.run(
-            args,
-            check=False,
-            cwd=cwd,
-            text=not binary,
-            input=input_text,
-            stdout=subprocess.PIPE if capture else None,
-            stderr=subprocess.PIPE if capture else None,
-            timeout=timeout,
-            env=env,
-        )
+        with cleaner_timing.measure(cleaner_timing.command_phase(args)):
+            result = subprocess.run(
+                args,
+                check=False,
+                cwd=cwd,
+                text=not binary,
+                input=input_text,
+                stdout=subprocess.PIPE if capture else None,
+                stderr=subprocess.PIPE if capture else None,
+                timeout=timeout,
+                env=env,
+            )
     except subprocess.TimeoutExpired as exc:
         cmd_label = " ".join(redact_args(args))
         raise SyncError(f"{cmd_label} timed out after {timeout}s") from exc
@@ -1549,9 +1552,10 @@ def prime_defaults() -> None:
 
 
 def sign_zip(seed_file: Path, archive: Path) -> str:
-    seed = base64.b64decode(seed_file.read_text(encoding="utf-8").strip())
-    key = Ed25519PrivateKey.from_private_bytes(seed)
-    return base64.b64encode(key.sign(archive.read_bytes())).decode()
+    with cleaner_timing.measure("zip.sign"):
+        seed = base64.b64decode(seed_file.read_text(encoding="utf-8").strip())
+        key = Ed25519PrivateKey.from_private_bytes(seed)
+        return base64.b64encode(key.sign(archive.read_bytes())).decode()
 
 
 def verify_archive_signature(
@@ -1562,7 +1566,8 @@ def verify_archive_signature(
             base64.b64decode(public_key_b64, validate=True)
         )
         signature = base64.b64decode(signature_b64, validate=True)
-        public_key.verify(signature, archive.read_bytes())
+        with cleaner_timing.measure("zip.verify_signature"):
+            public_key.verify(signature, archive.read_bytes())
     except InvalidSignature as exc:
         raise SyncError(
             f"Sparkle Ed25519 signature mismatch for {archive.name}"
@@ -1915,12 +1920,9 @@ def verify_zip_matches_app(zip_path: Path, reference_app: Path) -> dict:
     return {"zip_sha256": sha256_file(zip_path), "zip_size": zip_path.stat().st_size}
 
 
-def verify_dmg_contents(
-    dmg_path: Path, reference_app: Path, identity: dict
-) -> dict:
-    run(["codesign", "--verify", "--strict", str(dmg_path)])
-    run(["hdiutil", "verify", str(dmg_path)], timeout=600)
-    with tempfile.TemporaryDirectory(prefix="cleaner-dmg-verify-") as temp_dir:
+@contextmanager
+def _mount_readonly_dmg(dmg_path: Path, *, prefix: str):
+    with tempfile.TemporaryDirectory(prefix=prefix) as temp_dir:
         mount_point = Path(temp_dir) / "mnt"
         mount_point.mkdir()
         run(
@@ -1939,31 +1941,44 @@ def verify_dmg_contents(
             apps = list(mount_point.glob("*.app"))
             if [p.name for p in apps] != ["Cleaner.app"]:
                 raise SyncError(f"DMG must contain Cleaner.app, found {apps}")
-            apps_link = mount_point / "Applications"
-            if not apps_link.is_symlink() or str(apps_link.readlink()) != "/Applications":
-                raise SyncError("DMG Applications symlink missing or invalid")
-            instructions = mount_point / "使用说明.txt"
-            if not instructions.is_file() or not instructions.read_text(encoding="utf-8").strip():
-                raise SyncError("DMG 使用说明.txt missing or empty")
-            mounted_app = apps[0]
-            info = verify_app_bundle(
-                mounted_app, profile="release", identity=identity
-            )
-            if (mounted_app / "Contents/MacOS/Cleaner").read_bytes() != (
-                reference_app / "Contents/MacOS/Cleaner"
-            ).read_bytes():
-                raise SyncError("DMG app main binary differs from release app")
-            if (mounted_app / "Contents/Info.plist").read_bytes() != (
-                reference_app / "Contents/Info.plist"
-            ).read_bytes():
-                raise SyncError("DMG app Info.plist differs from release app")
-            if (mounted_app / "Contents/Library/LaunchServices" / HELPER_ID).read_bytes() != (
-                reference_app / "Contents/Library/LaunchServices" / HELPER_ID
-            ).read_bytes():
-                raise SyncError("DMG app helper binary differs from release app")
+            yield apps[0]
         finally:
             run(["hdiutil", "detach", str(mount_point)], check=False)
-    return {"dmg_sha256": sha256_file(dmg_path), "dmg_size": dmg_path.stat().st_size}
+
+
+@contextmanager
+def _verified_dmg(dmg_path: Path, reference_app: Path, identity: dict):
+    run(["codesign", "--verify", "--strict", str(dmg_path)])
+    run(["hdiutil", "verify", str(dmg_path)], timeout=600)
+    with _mount_readonly_dmg(dmg_path, prefix="cleaner-dmg-verify-") as mounted_app:
+        apps_link = mounted_app.parent / "Applications"
+        if not apps_link.is_symlink() or str(apps_link.readlink()) != "/Applications":
+            raise SyncError("DMG Applications symlink missing or invalid")
+        instructions = mounted_app.parent / "使用说明.txt"
+        if not instructions.is_file() or not instructions.read_text(encoding="utf-8").strip():
+            raise SyncError("DMG 使用说明.txt missing or empty")
+        verify_app_bundle(mounted_app, profile="release", identity=identity)
+        comparisons = {
+            "main binary": Path("Contents/MacOS/Cleaner"),
+            "Info.plist": Path("Contents/Info.plist"),
+            "helper binary": Path("Contents/Library/LaunchServices") / HELPER_ID,
+        }
+        for label, path in comparisons.items():
+            if (mounted_app / path).read_bytes() != (reference_app / path).read_bytes():
+                raise SyncError(f"DMG app {label} differs from release app")
+        verified_state = _artifact_file_state(dmg_path)
+        dmg_info = {"dmg_sha256": sha256_file(dmg_path), "dmg_size": verified_state[0]}
+        yield dmg_info, mounted_app, verified_state
+
+
+def verify_dmg_contents(dmg_path: Path, reference_app: Path, identity: dict) -> dict:
+    with _verified_dmg(dmg_path, reference_app, identity) as (dmg_info, _, _):
+        return dmg_info
+
+
+def _artifact_file_state(path: Path) -> tuple[int, int, int, int, int]:
+    info = path.stat()
+    return info.st_size, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
 def verify_release_directory(
@@ -1971,6 +1986,7 @@ def verify_release_directory(
     identity: dict | None = None,
     *,
     require_current_fingerprint: bool = False,
+    _retained_dmg_mount: ExitStack | None = None,
 ) -> dict:
     identity = identity or current_identity()
     release_dir = Path(release_dir)
@@ -1988,19 +2004,6 @@ def verify_release_directory(
         if not path.is_file():
             raise SyncError(f"release artifact missing: {path}")
 
-    zip_info = verify_zip_matches_app(zip_path, app)
-    dmg_info = verify_dmg_contents(dmg_path, app, identity)
-    expected_url = f"{GITHUB_REPO_URL}/releases/download/{tag}/{zip_name}"
-    parse_and_verify_appcast(
-        appcast_path.read_bytes(),
-        expected_version=app_meta["version"],
-        expected_build=app_meta["build"],
-        expected_url=expected_url,
-        expected_length=zip_path.stat().st_size,
-        public_key_b64=(KEYS / "sparkle_ed25519.pub").read_text().strip(),
-        archive_path=zip_path,
-    )
-
     manifest = cleaner_schema.load_json(manifest_path)
     if manifest.get("tag") != tag:
         raise SyncError(f"manifest tag {manifest.get('tag')} != {tag}")
@@ -2013,6 +2016,19 @@ def verify_release_directory(
         and manifest.get("input_fingerprint") != input_fingerprint()["digest"]
     ):
         raise SyncError("release manifest input fingerprint differs from current script/assets")
+
+    manifest_artifacts = manifest.get("artifacts") or {}
+    artifact_states = {}
+    for path in (zip_path, dmg_path, appcast_path):
+        rel_path = path.relative_to(release_dir).as_posix()
+        entry = manifest_artifacts.get(rel_path)
+        if not isinstance(entry, dict):
+            raise SyncError(f"manifest missing entry for {rel_path}")
+        state = _artifact_file_state(path)
+        size, *_ = state
+        if entry.get("size") != size:
+            raise SyncError(f"manifest hash/size mismatch for {rel_path}")
+        artifact_states[path] = state
 
     if not cleaner_schema.is_legacy(manifest):
         if manifest.get("source_dirty") is not False:
@@ -2042,36 +2058,58 @@ def verify_release_directory(
         if manifest["app_tree"].get("sha256") != app_tree["sha256"]:
             raise SyncError("manifest app tree hash mismatch")
 
-    expected_files = {
-        "Cleaner.app": None,
-        f"artifacts/{zip_name}": zip_info["zip_sha256"],
-        f"artifacts/{dmg_name}": dmg_info["dmg_sha256"],
-        "artifacts/appcast.xml": sha256_file(appcast_path),
-    }
-    manifest_artifacts = manifest.get("artifacts") or {}
-    for rel_path, expected_sha in expected_files.items():
-        if expected_sha is None:
-            continue
-        entry = manifest_artifacts.get(rel_path)
-        if not isinstance(entry, dict):
-            raise SyncError(f"manifest missing entry for {rel_path}")
-        actual_size = (release_dir / rel_path).stat().st_size
-        actual_sha = sha256_file(release_dir / rel_path)
-        if entry.get("size") != actual_size or entry.get("sha256") != actual_sha:
-            raise SyncError(f"manifest hash/size mismatch for {rel_path}")
+    zip_info = verify_zip_matches_app(zip_path, app)
+    appcast = appcast_path.read_bytes()
+    expected_url = f"{GITHUB_REPO_URL}/releases/download/{tag}/{zip_name}"
+    parse_and_verify_appcast(
+        appcast,
+        expected_version=app_meta["version"],
+        expected_build=app_meta["build"],
+        expected_url=expected_url,
+        expected_length=zip_info["zip_size"],
+        public_key_b64=(KEYS / "sparkle_ed25519.pub").read_text().strip(),
+        archive_path=zip_path,
+    )
+    with ExitStack() as local_mounts:
+        mount_owner = _retained_dmg_mount or local_mounts
+        dmg_info, mounted_app, dmg_state = mount_owner.enter_context(
+            _verified_dmg(dmg_path, app, identity)
+        )
+        artifact_states[dmg_path] = dmg_state
 
-    result = {
-        **app_meta,
-        "tag": tag,
-        "dmg": str(dmg_path),
-        "zip": str(zip_path),
-        "appcast": str(appcast_path),
-        "zip_sha256": zip_info["zip_sha256"],
-        "dmg_sha256": dmg_info["dmg_sha256"],
-        "zip_size": zip_info["zip_size"],
-        "dmg_size": dmg_info["dmg_size"],
-    }
-    return result
+        actual_artifacts = {
+            zip_path: (zip_info["zip_size"], zip_info["zip_sha256"]),
+            dmg_path: (dmg_info["dmg_size"], dmg_info["dmg_sha256"]),
+            appcast_path: (len(appcast), sha256_bytes(appcast)),
+        }
+        for path, (actual_size, actual_sha) in actual_artifacts.items():
+            rel_path = path.relative_to(release_dir).as_posix()
+            try:
+                unchanged = _artifact_file_state(path) == artifact_states[path]
+            except FileNotFoundError:
+                unchanged = False
+            if not unchanged:
+                raise SyncError(
+                    f"release artifact changed during verification: {rel_path}"
+                )
+            entry = manifest_artifacts[rel_path]
+            if entry.get("size") != actual_size or entry.get("sha256") != actual_sha:
+                raise SyncError(f"manifest hash/size mismatch for {rel_path}")
+
+        result = {
+            **app_meta,
+            "tag": tag,
+            "dmg": str(dmg_path),
+            "zip": str(zip_path),
+            "appcast": str(appcast_path),
+            "zip_sha256": zip_info["zip_sha256"],
+            "dmg_sha256": dmg_info["dmg_sha256"],
+            "zip_size": zip_info["zip_size"],
+            "dmg_size": dmg_info["dmg_size"],
+        }
+        if _retained_dmg_mount is not None:
+            result["mounted_app"] = mounted_app
+        return result
 
 
 def verify_installed_app(app: Path = INSTALLED_APP) -> dict:
@@ -2745,6 +2783,57 @@ def serve_feed() -> None:
         server.server_close()
 
 
+LOCAL_ARCHIVE_AUDIT_INTERVAL = 600
+HEALTHY_STATUS_INTERVAL = 60
+
+
+def _archive_identity(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+class FeedArchiveAudit:
+    """Remember a successful local ZIP check for the current daemon only."""
+
+    def __init__(self) -> None:
+        self._checked_archive: (
+            tuple[Path, str | None, tuple[int, int, int, int, int]] | None
+        ) = None
+        self._checked_at = 0.0
+
+    def invalidate(self) -> None:
+        self._checked_archive = None
+
+    def matches(
+        self, path: Path, expected_size: int | None, expected_digest: str | None
+    ) -> bool:
+        metadata = path.stat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != expected_size:
+            self.invalidate()
+            return False
+        identity = _archive_identity(metadata)
+        checked_archive = (path, expected_digest, identity)
+        if (
+            checked_archive == self._checked_archive
+            and time.monotonic() - self._checked_at < LOCAL_ARCHIVE_AUDIT_INTERVAL
+        ):
+            return True
+
+        self.invalidate()
+        with cleaner_timing.measure("sync.archive_sha256"):
+            digest = sha256_file(path)
+        if digest != expected_digest or _archive_identity(path.stat()) != identity:
+            return False
+        self._checked_archive = checked_archive
+        self._checked_at = time.monotonic()
+        return True
+
+
 def daemon(interval: int) -> None:
     ensure_dirs()
     status_path = STATE / "sync-status.json"
@@ -2753,6 +2842,8 @@ def daemon(interval: int) -> None:
     except SyncError:
         sync_status = cleaner_health.new_sync_status()
     runtime_fingerprint = input_fingerprint()["digest"]
+    archive_audit = FeedArchiveAudit()
+    last_healthy_status_write = None
     reload_requested = False
     handler = lambda *args, **kwargs: FeedHandler(
         *args, directory=str(FEED), **kwargs
@@ -2773,7 +2864,8 @@ def daemon(interval: int) -> None:
     log(f"serving {FEED} at {FEED_BASE}")
     try:
         while True:
-            current_fingerprint = input_fingerprint()["digest"]
+            with cleaner_timing.measure("sync.fingerprint"):
+                current_fingerprint = input_fingerprint()["digest"]
             if current_fingerprint != runtime_fingerprint:
                 log("source fingerprint changed; reloading sync daemon")
                 reload_requested = True
@@ -2783,7 +2875,8 @@ def daemon(interval: int) -> None:
             ):
                 time.sleep(interval)
                 continue
-            if needs_rebuild():
+            if needs_rebuild(current_fingerprint, archive_audit=archive_audit):
+                archive_audit.invalidate()
                 sync_status = cleaner_health.record_attempt(
                     sync_status, current_fingerprint, now=time.time()
                 )
@@ -2803,6 +2896,7 @@ def daemon(interval: int) -> None:
                         feed_build=state.get("build"),
                     )
                     cleaner_health.write_sync_status(status_path, sync_status)
+                    last_healthy_status_write = time.monotonic()
                 except Exception as exc:
                     sync_status = cleaner_health.record_failure(
                         sync_status,
@@ -2813,10 +2907,18 @@ def daemon(interval: int) -> None:
                     cleaner_health.write_sync_status(status_path, sync_status)
                     log(f"sync failed, keeping previous feed: {exc}")
             else:
+                was_healthy = sync_status.status == "healthy"
                 sync_status = cleaner_health.record_healthy_check(
                     sync_status, current_fingerprint, now=time.time()
                 )
-                cleaner_health.write_sync_status(status_path, sync_status)
+                now = time.monotonic()
+                if (
+                    not was_healthy
+                    or last_healthy_status_write is None
+                    or now - last_healthy_status_write >= HEALTHY_STATUS_INTERVAL
+                ):
+                    cleaner_health.write_sync_status(status_path, sync_status)
+                    last_healthy_status_write = now
             time.sleep(interval)
     except KeyboardInterrupt:
         log("sync daemon stopped")
@@ -2839,6 +2941,19 @@ def daemon(interval: int) -> None:
 def build_once(*, install: bool = False) -> dict:
     with build_lock():
         return _build_once(install=install)
+
+
+def _publish_local_archive(staged: Path, destination: Path, digest: str) -> None:
+    if destination.is_file() and sha256_file(destination) == digest:
+        return
+    incoming = destination.with_name(f".{destination.name}.incoming.{os.getpid()}")
+    try:
+        shutil.copy2(staged, incoming)
+        if sha256_file(incoming) != digest:
+            raise SyncError(f"local feed copy does not match verified ZIP: {destination}")
+        os.replace(incoming, destination)
+    finally:
+        incoming.unlink(missing_ok=True)
 
 
 def _build_once(*, install: bool = False) -> dict:
@@ -2881,6 +2996,7 @@ def _build_once(*, install: bool = False) -> dict:
             ]
         )
         zip_digest = sha256_file(temp_zip)
+        zip_size = temp_zip.stat().st_size
         archive_name = (
             f"Cleaner-{upstream['version']}-{build_version}-{zip_digest[:12]}.zip"
         )
@@ -2890,7 +3006,7 @@ def _build_once(*, install: bool = False) -> dict:
             build_version,
             archive_name,
             signature,
-            temp_zip.stat().st_size,
+            zip_size,
             feed_url=f"{FEED_BASE}/appcast.xml",
             minimum_system_version=upstream.get(
                 "minimum_system_version", MINIMUM_SYSTEM_VERSION
@@ -2920,14 +3036,7 @@ def _build_once(*, install: bool = False) -> dict:
                 pass
 
         feed_zip = FEED / archive_name
-        if not feed_zip.exists():
-            incoming = FEED / f".{archive_name}.incoming.{os.getpid()}"
-            try:
-                shutil.copy2(staged_zip, incoming)
-                os.replace(incoming, feed_zip)
-            finally:
-                if incoming.exists():
-                    incoming.unlink()
+        _publish_local_archive(staged_zip, feed_zip, zip_digest)
         atomic_write_text(FEED / "preview12.xml", appcast)
         atomic_write_text(FEED / "appcast.xml", appcast)
         atomic_replace_dir(temp_app, BUILD_APP)
@@ -2941,8 +3050,8 @@ def _build_once(*, install: bool = False) -> dict:
             "build": build_version,
             "patch_revision": PATCH_REVISION,
             "archive": archive_name,
-            "archive_size": feed_zip.stat().st_size,
-            "archive_sha256": sha256_file(feed_zip),
+            "archive_size": zip_size,
+            "archive_sha256": zip_digest,
             "input_fingerprint": fingerprint["digest"],
             "input_files": fingerprint["files"],
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -2967,16 +3076,19 @@ def _build_once(*, install: bool = False) -> dict:
     return state
 
 
-def needs_rebuild() -> bool:
+def needs_rebuild(
+    fingerprint: str | None = None, *, archive_audit: FeedArchiveAudit | None = None
+) -> bool:
     try:
         upstream = upstream_metadata(SOURCE_APP, verify_signature=False)
         state = json.loads((STATE / "state.json").read_text(encoding="utf-8"))
-        fingerprint = input_fingerprint()
+        if fingerprint is None:
+            fingerprint = input_fingerprint()["digest"]
         if (
             state.get("version") != upstream["version"]
             or state.get("upstream_build") != upstream["build"]
             or state.get("patch_revision") != PATCH_REVISION
-            or state.get("input_fingerprint") != fingerprint["digest"]
+            or state.get("input_fingerprint") != fingerprint
         ):
             return True
         appcast_path = FEED / "appcast.xml"
@@ -2992,14 +3104,13 @@ def needs_rebuild() -> bool:
         archive_name = state.get("archive", "")
         if Path(enclosure.attrib.get("url", "")).name != archive_name:
             return True
-        archive_path = FEED / archive_name
-        if not archive_name or not archive_path.is_file():
+        if not archive_name:
             return True
-        if archive_path.stat().st_size != state.get("archive_size"):
-            return True
-        if sha256_file(archive_path) != state.get("archive_sha256"):
-            return True
-        return False
+        if archive_audit is None:
+            archive_audit = FeedArchiveAudit()
+        return not archive_audit.matches(
+            FEED / archive_name, state.get("archive_size"), state.get("archive_sha256")
+        )
     except Exception:
         return True
 
@@ -3131,65 +3242,53 @@ def install_release(tag: str | None = None, dmg_path: Path | None = None) -> dic
     if tag is not None and manifest_tag != tag:
         raise SyncError(f"manifest tag {manifest_tag} != requested {tag}")
     identity = current_identity()
-    verified = verify_release_directory(
-        RELEASE, identity=identity, require_current_fingerprint=False
-    )
-    if dmg_path is None:
-        dmg = Path(verified["dmg"])
-    else:
-        dmg = Path(dmg_path)
-        if not dmg.is_file():
-            raise SyncError(f"DMG not found: {dmg}")
-        expected_entry = (manifest.get("artifacts") or {}).get(
-            f"artifacts/{dmg.name}"
+    with ExitStack() as mounts:
+        verified = verify_release_directory(
+            RELEASE,
+            identity=identity,
+            require_current_fingerprint=False,
+            _retained_dmg_mount=mounts if dmg_path is None else None,
         )
-        if not expected_entry:
-            raise SyncError(
-                f"DMG {dmg.name} is not the artifact recorded by release manifest"
+        if dmg_path is None:
+            dmg = Path(verified["dmg"])
+            source_app = verified["mounted_app"]
+        else:
+            dmg = Path(dmg_path)
+            if not dmg.is_file():
+                raise SyncError(f"DMG not found: {dmg}")
+            expected_entry = (manifest.get("artifacts") or {}).get(
+                f"artifacts/{dmg.name}"
             )
-        if (
-            dmg.stat().st_size != expected_entry.get("size")
-            or sha256_file(dmg) != expected_entry.get("sha256")
-        ):
-            raise SyncError(f"DMG hash/size mismatch: {dmg}")
-        verify_dmg_contents(dmg, RELEASE / "Cleaner.app", identity)
-
-    with tempfile.TemporaryDirectory(prefix="cleaner-install-release-") as temp_dir:
-        mount_point = Path(temp_dir) / "mnt"
-        mount_point.mkdir()
-        run(
-            [
-                "hdiutil",
-                "attach",
-                "-nobrowse",
-                "-readonly",
-                "-noverify",
-                "-mountpoint",
-                str(mount_point),
-                str(dmg),
-            ]
-        )
-        try:
-            apps = list(mount_point.glob("*.app"))
-            if [path.name for path in apps] != ["Cleaner.app"]:
-                raise SyncError(f"DMG must contain Cleaner.app, found {apps}")
-            source_app = apps[0]
-
-            def validate_bundle(path: Path) -> None:
-                verify_app_bundle(
-                    path,
-                    profile="release",
-                    identity=identity,
-                    expected_build=manifest["build"],
+            if not expected_entry:
+                raise SyncError(
+                    f"DMG {dmg.name} is not the artifact recorded by release manifest"
                 )
-                cleaner_verify.verify_manifest_against_app(
-                    path,
-                    manifest,
-                    release_dir=RELEASE,
-                    root_sha1=identity["root_sha1"],
-                    run_fn=run,
-                )
+            if (
+                dmg.stat().st_size != expected_entry.get("size")
+                or sha256_file(dmg) != expected_entry.get("sha256")
+            ):
+                raise SyncError(f"DMG hash/size mismatch: {dmg}")
+            verify_dmg_contents(dmg, RELEASE / "Cleaner.app", identity)
+            source_app = mounts.enter_context(
+                _mount_readonly_dmg(dmg, prefix="cleaner-install-release-")
+            )
 
+        def validate_bundle(path: Path) -> None:
+            verify_app_bundle(
+                path,
+                profile="release",
+                identity=identity,
+                expected_build=manifest["build"],
+            )
+            cleaner_verify.verify_manifest_against_app(
+                path,
+                manifest,
+                release_dir=RELEASE,
+                root_sha1=identity["root_sha1"],
+                run_fn=run,
+            )
+
+        with cleaner_timing.measure("install.transaction"):
             install_result = install_copy(
                 source_app,
                 INSTALLED_APP,
@@ -3197,8 +3296,6 @@ def install_release(tag: str | None = None, dmg_path: Path | None = None) -> dic
                 validate_fn=validate_bundle,
                 expected_build=int(manifest["build"]),
             )
-        finally:
-            run(["hdiutil", "detach", str(mount_point)], check=False)
 
     installed = verify_installed_app(INSTALLED_APP)
     return {
@@ -3401,4 +3498,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with cleaner_timing.measure("cleaner_sync.total"):
+        raise SystemExit(main())

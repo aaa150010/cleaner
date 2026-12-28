@@ -56,6 +56,8 @@ python3 tools/verify_cleaner.py --mode public  # 校验 GitHub latest appcast �
 python3 -m unittest discover -s tools -p 'test_*.py' -v
 ```
 
+在命令前加 `CLEANER_TIMINGS=1` 可将分段耗时输出到 stderr，例如 `CLEANER_TIMINGS=1 python3 tools/verify_cleaner.py --mode release`。记录包括签名、压缩和解压、DMG 创建与挂载、网络请求以及命令总耗时，格式为 `timing dmg.attach elapsed_ms=123.456`。计时记录只包含阶段名称和耗时。同步器计时还记录每轮输入指纹、实际读取 ZIP 计算哈希和状态写入，可用记录条数统计操作次数。
+
 ## GitHub 发布
 
 发布构建只在本机运行，因为只有本机安装了原版 Mole。构建流程会生成 arm64 应用、DMG、Sparkle ZIP 和 appcast，然后上传到公开仓库的 Releases。
@@ -79,6 +81,7 @@ python3 tools/cleaner_sync.py release --tag v<version>-cleaner.<revision>
 
 - `release --build-only` 在干净提交上构建，记录 git HEAD/tree、工具链元数据、应用树哈希和关键文件哈希；在独立临时目录完成签名、打包和完整验证后原子写入 `~/Library/Application Support/CleanerSync/release`。
 - 后续 `release --tag` 不重新构建，而是复用并复核同一批产物；上传前强制检查当前分支为 `main`、工作区干净、manifest 提交与 HEAD/tree 一致、HEAD 与 `origin/main` 一致，并校验 tag、远端资产和全量资产 SHA-256。
+- 默认 `install-release` 复用校验时挂载的只读 DMG 作为安装源，完成后卸载；安装前校验、复制后的应用校验、失败回滚和启动确认均保留。显式传入 `--dmg` 时继续验证指定文件后再挂载安装。
 - 正式发布先创建草稿 Release，下载并核对 DMG、ZIP、`appcast.xml` 的数量、大小和哈希后才转为正式版并设为 `latest`，随后验证公开 `appcast.xml` 与远端 ZIP 的 Ed25519 签名和 SHA-256。
 - 显式传入 `--draft` 或 `--prerelease` 时只创建对应状态的 Release，不会修改 `latest`。
 - 网络层统一处理 Git、`gh` 和 `curl` 的系统代理与 `CLEANER_PROXY`；配置代理时优先代理，失败后回退直连，本地回环地址始终绕过代理。
@@ -116,7 +119,7 @@ curl http://127.0.0.1:47832/appcast.xml
 
 LaunchAgent `com.lwh.CleanerX.Sync` 直接运行本仓库的 `tools/cleaner_sync.py`（使用 `/usr/bin/python3`），移动或删除该仓库路径会导致同步服务无法运行。
 
-同步器每 20 秒检查一次，满足以下任一条件时触发重建：上游 `/Applications/Mole.app` 的版本号、构建号变化，`PATCH_REVISION` 或脚本/图标资源输入指纹变化，或本地 appcast/ZIP 缺失、大小或哈希不匹配。相同输入指纹连续失败时使用 20s、40s、80s…最高 600s 的退避；脚本或资源变化时会自动重载守护进程。`status` 和 `doctor` 可检查 feed、LaunchAgent、锚点、身份和代理健康状态。
+同步器每 20 秒检查上游版本、输入指纹和本地 feed。进程启动后首次检查、ZIP 文件身份或预期哈希变化时，立即读取 ZIP 计算 SHA-256。平稳期间每 10 分钟复验，文件元数据未反映的内容损坏会在复验时发现。健康状态每 60 秒记录一次，构建和失败等状态变化即时记录。脚本或资源变化会自动重载同步器，相同输入指纹连续失败时使用 20s、40s、80s…最高 600s 的退避。`status` 和 `doctor` 会即时全量校验本地 ZIP。
 
 触发重建后的步骤：
 

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from . import timing
 from .errors import SyncError
 
 
@@ -200,7 +201,8 @@ def write_sync_status(path: Path, status: SyncStatus | dict[str, Any]) -> SyncSt
     normalized = coerce_sync_status(status)
     normalized.schema_version = SCHEMA_VERSION
     normalized.updated_at = _utc_now_iso()
-    _atomic_write_json(Path(path), normalized.to_dict())
+    with timing.measure("sync.status_write"):
+        _atomic_write_json(Path(path), normalized.to_dict())
     return normalized
 
 

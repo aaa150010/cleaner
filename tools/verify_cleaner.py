@@ -6,6 +6,7 @@ import json
 import sys
 from pathlib import Path
 
+from cleaner import timing as cleaner_timing
 from cleaner_sync import (
     INSTALLED_APP,
     RELEASE,
@@ -113,4 +114,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with cleaner_timing.measure("verify_cleaner.total"):
+        raise SystemExit(main())

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -140,58 +143,6 @@ class CommandTests(unittest.TestCase):
             self.assertTrue(report["healthy"], report)
             self.assertEqual(len(report["checks"]), 8)
 
-    def test_install_release_mounts_dmg_and_uses_launching_install(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            release_dir = Path(tmp) / "release"
-            artifacts = release_dir / "artifacts"
-            artifacts.mkdir(parents=True)
-            dmg = artifacts / "Cleaner-1.26.2-450007-arm64.dmg"
-            dmg.write_bytes(b"dmg")
-            manifest = {
-                "schema_version": 2,
-                "tag": "v1.26.2-cleaner.7",
-                "version": "1.26.2",
-                "build": 450007,
-                "upstream_build": 450,
-                "artifacts": {},
-            }
-            (release_dir / "manifest.json").write_text(json.dumps(manifest))
-            verified = {
-                "tag": "v1.26.2-cleaner.7",
-                "version": "1.26.2",
-                "build": 450007,
-                "dmg": str(dmg),
-                "zip": str(artifacts / "Cleaner.zip"),
-                "appcast": str(artifacts / "appcast.xml"),
-            }
-
-            def fake_run(args, **kwargs):
-                if args[0] == "hdiutil" and "attach" in args:
-                    mount = Path(args[args.index("-mountpoint") + 1])
-                    app = mount / "Cleaner.app"
-                    (app / "Contents/MacOS").mkdir(parents=True)
-                    (app / "Contents/MacOS/Cleaner").write_text("new")
-                return completed(args)
-
-            with mock.patch.object(cs, "RELEASE", release_dir), mock.patch.object(
-                cs, "current_identity", return_value={"root_sha1": "aabb"}
-            ), mock.patch.object(
-                cs, "verify_release_directory", return_value=verified
-            ), mock.patch.object(
-                cs, "run", side_effect=fake_run
-            ), mock.patch.object(
-                cs, "install_copy", return_value={"launched": True}
-            ) as install_copy, mock.patch.object(
-                cs,
-                "verify_installed_app",
-                return_value={"version": "1.26.2", "build": 450007},
-            ):
-                result = cs.install_release("v1.26.2-cleaner.7")
-            self.assertTrue(result["launched"])
-            install_copy.assert_called_once()
-            self.assertTrue(install_copy.call_args.kwargs["launch"])
-            self.assertEqual(install_copy.call_args.kwargs["expected_build"], 450007)
-
     def test_build_release_rejects_dirty_source(self):
         with mock.patch.object(
             cs.cleaner_provenance,
@@ -215,6 +166,158 @@ class CommandTests(unittest.TestCase):
             minimum_system_version="15.2",
         )
         self.assertIn("<sparkle:minimumSystemVersion>15.2</sparkle:minimumSystemVersion>", xml)
+
+
+class ReleaseInstallTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        release_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.release_dir = release_dir
+        self.app = release_dir / "Cleaner.app"
+        app_files = {
+            "main_binary_sha256": self.app / "Contents/MacOS/Cleaner",
+            "helper_sha256": self.app / "Contents/Library/LaunchServices" / cs.HELPER_ID,
+            "info_plist_sha256": self.app / "Contents/Info.plist",
+        }
+        for name, path in app_files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+
+        artifacts = release_dir / "artifacts"
+        artifacts.mkdir()
+        self.zip = artifacts / "Cleaner-1.26.2-450007-arm64.zip"
+        self.dmg = artifacts / "Cleaner-1.26.2-450007-arm64.dmg"
+        self.appcast = artifacts / "appcast.xml"
+        artifacts_bytes = {self.zip: b"zip", self.dmg: b"dmg", self.appcast: b"xml"}
+        for path, content in artifacts_bytes.items():
+            path.write_bytes(content)
+        (release_dir / "sparkle_ed25519.pub").write_text("test-public-key")
+
+        self.tag = "v1.26.2-cleaner.7"
+        app_meta = {
+            "version": "1.26.2",
+            "build": 450007,
+            "patch_revision": 7,
+            "minimum_system_version": "14.0",
+        }
+        manifest = {
+            **app_meta,
+            "schema_version": 2,
+            "source_dirty": False,
+            "git_head_at_build": "head",
+            "git_tree_at_build": "tree",
+            "tag": self.tag,
+            "app_tree": cs.cleaner_verify.tree_digest(self.app),
+            "files": {name: cs.sha256_file(path) for name, path in app_files.items()},
+            "artifacts": {
+                path.relative_to(release_dir).as_posix(): {
+                    "size": path.stat().st_size,
+                    "sha256": cs.sha256_file(path),
+                }
+                for path in (self.zip, self.dmg, self.appcast)
+            },
+        }
+        (release_dir / "manifest.json").write_text(json.dumps(manifest))
+        self.hdiutil = []
+        self.mounted_images = []
+        stack.enter_context(mock.patch.object(cs, "RELEASE", release_dir))
+        stack.enter_context(mock.patch.object(cs, "KEYS", release_dir))
+        stack.enter_context(
+            mock.patch.object(cs, "current_identity", return_value={"root_sha1": "aabb"})
+        )
+        stack.enter_context(mock.patch.object(cs, "verify_app_bundle", return_value=app_meta))
+        stack.enter_context(mock.patch.object(cs, "run", side_effect=self.fake_run))
+        self.verify_appcast = stack.enter_context(
+            mock.patch.object(cs, "parse_and_verify_appcast")
+        )
+        self.sha256_file = stack.enter_context(
+            mock.patch.object(cs, "sha256_file", wraps=cs.sha256_file)
+        )
+        self.install_copy = stack.enter_context(
+            mock.patch.object(cs, "install_copy", side_effect=self.fake_install)
+        )
+        self.verify_installed = stack.enter_context(
+            mock.patch.object(cs, "verify_installed_app", return_value=app_meta)
+        )
+
+    def fake_run(self, args, **kwargs):
+        if args[0] == "ditto":
+            shutil.copytree(self.app, Path(args[-1]) / "Cleaner.app")
+        elif args[0] == "hdiutil":
+            self.hdiutil.append(args[1])
+            if args[1] == "verify":
+                metadata = self.dmg.stat()
+                os.utime(
+                    self.dmg,
+                    ns=(metadata.st_atime_ns, metadata.st_mtime_ns + 1_000_000_000),
+                )
+            if args[1] == "attach":
+                self.assertIn("-readonly", args)
+                self.mounted_images.append(Path(args[-1]))
+                mount = Path(args[args.index("-mountpoint") + 1])
+                shutil.copytree(self.app, mount / "Cleaner.app")
+                (mount / "Applications").symlink_to("/Applications")
+                (mount / "使用说明.txt").write_text("instructions")
+        return completed(args)
+
+    def fake_install(self, source, target, *, launch, validate_fn, expected_build):
+        self.assertTrue(source.is_dir())
+        self.assertEqual(self.hdiutil[-1], "attach")
+        self.assertTrue(launch)
+        self.assertEqual(expected_build, 450007)
+        return {"launched": True}
+
+    def test_default_install_reuses_verified_mount_and_artifact_hashes(self):
+        result = cs.install_release(self.tag)
+        self.assertTrue(result["launched"])
+        self.assertEqual(self.hdiutil, ["verify", "attach", "detach"])
+        self.install_copy.assert_called_once()
+        self.verify_installed.assert_called_once()
+        paths = [call.args[0] for call in self.sha256_file.call_args_list]
+        self.assertEqual(paths.count(self.zip), 1)
+        self.assertEqual(paths.count(self.dmg), 1)
+        self.assertNotIn(self.appcast, paths)
+
+    def test_default_install_detaches_verified_mount_on_copy_failure(self):
+        self.install_copy.side_effect = cs.SyncError("copy failed")
+        with self.assertRaisesRegex(cs.SyncError, "copy failed"):
+            cs.install_release(self.tag)
+        self.assertEqual(self.hdiutil, ["verify", "attach", "detach"])
+        self.verify_installed.assert_not_called()
+
+    def test_explicit_dmg_is_checked_and_used_as_the_install_source(self):
+        custom_dmg = self.release_dir / self.dmg.name
+        custom_dmg.write_bytes(b"bad")
+        with self.assertRaisesRegex(cs.SyncError, "DMG hash/size mismatch"):
+            cs.install_release(self.tag, custom_dmg)
+        self.assertEqual(self.mounted_images, [self.dmg])
+        self.install_copy.assert_not_called()
+
+        custom_dmg.write_bytes(self.dmg.read_bytes())
+        self.mounted_images.clear()
+        result = cs.install_release(self.tag, custom_dmg)
+        self.assertEqual(self.mounted_images, [self.dmg, custom_dmg, custom_dmg])
+        self.assertEqual(result["dmg"], str(custom_dmg))
+        self.install_copy.assert_called_once()
+
+    def test_release_verification_rejects_archive_replaced_during_verification(self):
+        def replace_archive(*args, **kwargs):
+            replacement = self.zip.with_suffix(".replacement")
+            replacement.write_bytes(self.zip.read_bytes())
+            replacement.replace(self.zip)
+
+        self.verify_appcast.side_effect = replace_archive
+        with self.assertRaisesRegex(cs.SyncError, "release artifact changed during verification"):
+            cs.install_release(self.tag)
+        self.assertEqual(self.hdiutil, ["verify", "attach", "detach"])
+        self.install_copy.assert_not_called()
+
+    def test_release_verification_retains_manifest_hash_check(self):
+        self.dmg.write_bytes(b"bad")
+        with self.assertRaisesRegex(cs.SyncError, "manifest hash/size mismatch for artifacts/.*dmg"):
+            cs.install_release(self.tag)
+        self.install_copy.assert_not_called()
 
 
 if __name__ == "__main__":
